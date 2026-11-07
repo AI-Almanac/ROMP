@@ -20,7 +20,7 @@ from hcwf.onset.model import Definition, DerivedSeasons, FirstPassage
 from hcwf.errors import DefinitionError, RegionError
 
 __all__ = [
-    "FORECAST_BOUNDARY", "OnsetSetup", "Thresholds", "forecast_reach", "history_needs_previous_year", "onset_setup",
+    "FORECAST_BOUNDARY", "OnsetSetup", "Thresholds", "forecast_reach", "history_needs_previous_year", "crossing_season_end", "onset_setup",
 ]
 
 
@@ -421,6 +421,42 @@ def history_needs_previous_year(setup: OnsetSetup) -> bool:
         return True
     doy = datetime.date(2001, start.month, start.day).timetuple().tm_yday + start.offset_days
     return doy - history_lookback(setup.definition) < 1
+
+
+def crossing_season_end(setup: OnsetSetup, year: int):
+    """Return the last day of observed rain a season of ``year`` that crosses New Year needs, or None for any other season.
+
+    That is the season's end in the next year (shifted by its offset) plus the rule's reach after the candidate day, so
+    the last candidate is judged on whole days. A season inside one calendar year, a derived season and a season with a
+    climatological bound have no such day.
+
+    Parameters
+    ----------
+    setup : OnsetSetup
+        The resolved onset setup.
+    year : int
+        The season's year, the year it starts.
+
+    Returns
+    -------
+    numpy.datetime64 or None
+        The day (``datetime64[D]``), or None when the season does not cross New Year.
+    """
+    import calendar
+    import datetime
+
+    import numpy as np
+
+    seasons = setup.definition.seasons
+    if isinstance(seasons, DerivedSeasons):
+        return None
+    season = next(s for s in seasons if s.name == setup.season)
+    start, end = season.start, season.end
+    if start.month is None or end.month is None or (end.month, end.day) >= (start.month, start.day):
+        return None
+    day = min(end.day, calendar.monthrange(year + 1, end.month)[1])
+    last = datetime.date(year + 1, end.month, day) + datetime.timedelta(days=end.offset_days + forecast_reach(setup))
+    return np.datetime64(last, "D")
 
 
 def _changed_keys(changes: dict) -> list[str]:

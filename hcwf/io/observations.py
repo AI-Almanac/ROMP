@@ -23,7 +23,7 @@ import xarray as xr
 
 from hcwf.cache import memo
 from hcwf.config.model import NO_SELECTION
-from hcwf.config.onset import history_needs_previous_year
+from hcwf.config.onset import crossing_season_end, history_needs_previous_year
 from hcwf.io.dims import dim_fmt, rename_model_dims
 from hcwf.io.stores import observation_source, open_data, open_store
 from hcwf.onset.ingest import observation_shift_days
@@ -436,7 +436,10 @@ def _open_year(year, store, path, read: ObsRead):
         if ds.sizes["time"] == 0:
             raise FileNotFoundError(f"No observations for year {year} in {store}")
         return ds
-    return dim_fmt(rename_model_dims(open_data(path), read.obs.dims_map()))
+    ds = dim_fmt(rename_model_dims(open_data(path), read.obs.dims_map()))
+    if read.obs.units is not None:   # units are read a year at a time: a file of several years gives this year's days
+        ds = ds.sel(time=slice(f"{year}-01-01", f"{year}-12-31"))
+    return ds
 
 
 def _observation_box(year, read: ObsRead, keep=False):
@@ -718,6 +721,44 @@ def _at_grid_point(data, select):
     return data.sel(lat=[select.lat], lon=[select.lon]) if select.grid_point else data
 
 
+def observation_season(year, read: ObsRead):
+    """Load the observations a season of ``year`` is searched in: the year, and for a season crossing New Year the next one's start.
+
+    A season inside one calendar year gets `observation_year` as it is. A season crossing New Year (see
+    `hcwf.config.onset.crossing_season_end`) gets the days from 1 January of ``year`` to the season's end in the next year (and
+    the rule's reach after it), the days after the year's own last day read from the next year's file or store
+    (`observation_year`); a missing next year leaves the season as far as the year's data goes. Files holding several
+    years (one file of all years, a store) give only those days.
+
+    Parameters
+    ----------
+    year : int
+        The season's year (the year it starts).
+    read : ObsRead
+        The typed inputs of the observation reading; ``onset`` sets the season.
+
+    Returns
+    -------
+    xarray.DataArray
+        The daily rain as `observation_year` returns it, with the days of the next year appended for a crossing season.
+    """
+    current = observation_year(year, read)
+    limit = None if read.onset is None else crossing_season_end(read.onset, year)
+    if limit is None:
+        return current
+    current = current.sel(time=slice(f"{year}-01-01", str(limit)))
+    if np.datetime64(current["time"].values[-1], "D") < limit:
+        try:
+            following = observation_year(year + 1, read)
+        except FileNotFoundError:
+            return current
+        after = following["time"].values > current["time"].values[-1]
+        following = following.isel(time=np.flatnonzero(after)).sel(time=slice(None, str(limit)))
+        if following.sizes["time"]:
+            current = xr.concat([current, following], dim="time")
+    return current
+
+
 def observation_year_once(year, read: ObsRead):
     """Read one observation year for a single use: the held copy if there is one, else a read that is not kept.
 
@@ -843,12 +884,12 @@ def observed_history(year, current, onset, obs, area, options, select=NO_SELECTI
 
 
 def observations_of(year, rc, select=NO_SELECTION):
-    """Call `load_observations` with the settings of a run.
+    """Call `observation_season` with the settings of a run.
 
     Parameters
     ----------
     year : int
-        The year to load.
+        The season's year.
     rc : hcwf.config.model.RunConfig
         The run configuration.
     select : hcwf.config.model.Selection, default NO_SELECTION
@@ -857,11 +898,10 @@ def observations_of(year, rc, select=NO_SELECTION):
     Returns
     -------
     xarray.DataArray
-        The year's daily rain (see `load_observations`).
+        The season's daily rain (see `observation_season`; `load_observations` for the year alone).
     """
-    return load_observations(year, rc.observations, rc.area, rc.onset_options, select,
-                             onset=rc.onset if rc.observations.units is not None else None,
-                             run_years=rc.evaluation.years, dir_fig=rc.output.figure_dir)
+    return observation_season(year, ObsRead(rc.observations, rc.area, rc.onset_options, select, rc.onset,
+                                            tuple(rc.evaluation.years), rc.output.figure_dir))
 
 
 def observation_years_of(years, rc, select=NO_SELECTION, hold=True):

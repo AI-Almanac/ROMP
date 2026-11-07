@@ -14,13 +14,14 @@ import xarray as xr
 from hcwf.blend import TrainedBlend
 from hcwf.blend import features
 from hcwf.blend import forecast as forecast_module
+from hcwf.blend.training import train
 from hcwf.config.build import resolve
 from hcwf.config.convert_specs import convert_blend
 from hcwf.onset.climatology import ReferenceOnset
 from hcwf.references import kde
 
 LATS, LONS = [10.0, 10.25], [70.0, 70.25]
-OBS_YEARS = range(2000, 2014)
+OBS_YEARS = range(2000, 2015)   # the season of 2013 ends in the file of 2014
 FORECAST_YEARS = range(2010, 2014)
 LEAD_DAYS = 40
 
@@ -96,11 +97,18 @@ def rain(dates, onset: dt.date) -> np.ndarray:
     return np.where(days < 0, 0.0, np.where(days < 3, 10.0, 6.0)).astype("float32")
 
 
+def season_rain(dates, cell: int) -> np.ndarray:
+    """Rain of each day by the onset of the season it is in (the season starts on 1 October)."""
+    return np.array([rain([d], onset_date(d.year if d.month >= 10 else d.year - 1, cell))[0] for d in dates],
+                    dtype="float32")
+
+
 def write_observations(folder: Path):
+    """Calendar-year files, the way observations are kept: the season of a year ends in the next year's file."""
     folder.mkdir()
     for year in OBS_YEARS:
-        dates = [dt.date(year, 10, 1) + dt.timedelta(days=i) for i in range(180)]   # a season's file runs to March
-        data = np.stack([np.stack([rain(dates, onset_date(year, i * 2 + j)) for j in range(len(LONS))], axis=-1)
+        dates = [dt.date(year, 1, 1) + dt.timedelta(days=i) for i in range(365 + (year % 4 == 0))]
+        data = np.stack([np.stack([season_rain(dates, i * 2 + j) for j in range(len(LONS))], axis=-1)
                          for i in range(len(LATS))], axis=1)
         xr.Dataset({"precip": (("time", "lat", "lon"), data)},
                    coords={"time": pd.to_datetime(dates), "lat": LATS, "lon": LONS}).to_netcdf(folder / f"{year}.nc")
@@ -136,39 +144,6 @@ def crossing_config(root) -> dict:
     }
 
 
-def _trained(rc):
-    """What `hcwf.blend.training.train` does, with the observed onsets given (a season's observation file cannot cross
-    New Year yet, so they are the known onsets of the synthetic rain)."""
-    from dataclasses import replace
-
-    from hcwf.blend import evaluation as evaluation_stage
-    from hcwf.blend.recipe import blend_season_start
-    from hcwf.blend.samples import ObservedOnsets
-    from hcwf.blend.training import Inputs, TrainingResult
-    from hcwf.io.thresholds import thresholds_of
-
-    recipe, setup = rc.blend, rc.onset
-    ids = np.array([f"{lat:.2f}_{lon:.2f}" for lat in LATS for lon in LONS])
-    parts = []
-    for year in OBS_YEARS:
-        dates = np.array([np.datetime64(onset_date(year, k)) for k in range(len(ids))])
-        days = kde.season_days(dates, (10, 1), label_years=year)[:, None]
-        parts.append({"ids": ids, "years": np.array([year]), "onset_day": days, "onset_idx": days.copy(),
-                      "present": np.ones((len(ids), 1), dtype=bool)})
-    observed = ObservedOnsets.from_parts(parts, blend_season_start(setup))
-    thresholds = thresholds_of(replace(rc, evaluation=replace(rc.evaluation, years=())), rc.models[0])
-    blendable = observed.blendable(recipe.climatology.min_onset_years)
-    forecasts = {"ens": features.forecast(rc, recipe, "ens", thresholds, None, keep_ids=blendable,
-                                          years=rc.evaluation.years, workers=1, needed_only=True)}
-    climatology = features.climatology(recipe, setup, observed, sorted(forecasts["ens"].years), workers=1)
-    weekly = features.weekly(recipe, setup.definition, climatology, observed, forecasts)
-    evaluation = evaluation_stage.evaluate(weekly, recipe, evaluation_stage.dissemination_ids(rc.observations.units, weekly),
-                                           workers=1, budget_bytes=None, final=True)
-    inputs = Inputs(thresholds=thresholds, reference=None, observed=observed, forecasts=forecasts,
-                    climatology=climatology, weekly=weekly)
-    return TrainingResult(rc=rc, inputs=inputs, evaluation=evaluation)
-
-
 @pytest.fixture(scope="module")
 def crossing(tmp_path_factory):
     from hcwf.config.model import RunConfig
@@ -180,9 +155,45 @@ def crossing(tmp_path_factory):
     conversion.mapping["onset"]["rule"]["season"] = {"from": "10-01", "to": "02-28"}
     cfg = dict(resolve(conversion.mapping, write=False, tmp=Path(tempfile.mkdtemp(prefix="blend-run-"))).values)
     cfg["cache_dir"] = str(root / "cache")
-    result = _trained(RunConfig.from_flat({**cfg, "parallel_workers": 1}))
+    result = train(RunConfig.from_flat({**cfg, "parallel_workers": 1}))
     path = result.save(root / "trained") / "trained.blend"
     return root, result, TrainedBlend.load(path)
+
+
+def _expected_onsets():
+    """Onset day of each (cell, year) from the season start, as the synthetic rain was written."""
+    return {year: [(onset_date(year, k) - dt.date(year, 10, 1)).days for k in range(len(LATS) * len(LONS))]
+            for year in OBS_YEARS if year < 2014}
+
+
+def _observed_days(result):
+    data = result.inputs.observed.data
+    return {int(year): data["onset_day"].sel(year=year).values.tolist() for year in data["year"].values}
+
+
+def test_observed_onsets_come_from_the_files_of_the_season_year_and_the_next(crossing):
+    """The rain of December and January is in two files; the onsets are those written, labelled by the season's year."""
+    _, result, _ = crossing
+    got = _observed_days(result)
+    for year, days in _expected_onsets().items():
+        np.testing.assert_array_equal(got[year], days, err_msg=str(year))
+
+
+def test_the_same_observations_in_a_store_give_the_same_observed_onsets(crossing, tmp_path):
+    from hcwf.config.model import RunConfig
+
+    root, result, _ = crossing
+    parts = [xr.open_dataset(root / "obs" / f"{y}.nc").load() for y in OBS_YEARS]
+    xr.concat(parts, dim="time").to_zarr(tmp_path / "obs.zarr")
+    conversion = convert_blend(crossing_config(root))
+    conversion.mapping["onset"]["rule"]["season"] = {"from": "10-01", "to": "02-28"}
+    cfg = dict(resolve(conversion.mapping, write=False, tmp=Path(tempfile.mkdtemp(prefix="blend-run-"))).values)
+    cfg.update(cache_dir=str(tmp_path / "cache"), obs_dir=str(tmp_path / "obs.zarr"), obs_paths=None, parallel_workers=1)
+    stored = train(RunConfig.from_flat(cfg))
+    got, want = _observed_days(stored), _observed_days(result)
+    assert got.keys() == want.keys()
+    for year in want:
+        np.testing.assert_array_equal(got[year], want[year], err_msg=str(year))
 
 
 def test_the_weekly_year_is_the_season_year_so_a_cv_fold_keeps_a_whole_season(crossing):

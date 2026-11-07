@@ -80,7 +80,7 @@ In code: `hcwf.onset.definition.without_dry_spell_check(defn)`. On the CLI: `hcw
 
 ## Forecast history
 
-`forecast_history: observed` (the default for definitions) searches each forecast together with the observed rain up to the day before its first lead. A wet spell that began in the observations can be completed by the forecast, and a season that started before the init is searched from its start. Nothing observed on or after lead 1's date is read. HCWF also loads the previous year's observations when the season wraps over New Year or the rule looks back past 1 January.
+`forecast_history: observed` (the default for definitions) searches each forecast together with the observed rain up to the day before its first lead. A wet spell that began in the observations can be completed by the forecast, and a season that started before the init is searched from its start. Nothing observed on or after lead 1's date is read. HCWF also loads the previous year's observations when the season wraps over New Year or the rule looks back past 1 January. For a season that wraps, the observed onsets of season year Y (the year the season starts) are searched in the days from 1 January of Y to the season's end in Y+1 and the rule's reach after it (`hcwf.io.observations.observation_season`): the days after Y's own last day come from the file or store of Y+1, whatever the layout (a file a year, a file of all years, a zarr store); a missing Y+1 leaves the season as far as Y's data goes. Benchmarks and blends read observations through the same function.
 
 `none` searches the forecast leads alone, as earlier (flat-key) runs did; `hcwf-run convert` writes it.
 

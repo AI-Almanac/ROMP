@@ -156,6 +156,46 @@ def test_unit_observations_read_the_same_from_flat_keys(tmp_path):
         observations_io.load_observations(2003, obs, area_spec(), options_spec(), Selection())
 
 
+def _unit_days(first, last):
+    times = pd.date_range(first, last, freq="D")
+    data = np.arange(len(times), dtype="float32")[:, None] + np.arange(3, dtype="float32")[None, :]
+    return xr.Dataset({"precip": (("time", "adm3_name"), data, {"units": "mm"})},
+                      coords={"time": times, "adm3_name": ["north", "south", "East ward"]})
+
+
+@pytest.mark.parametrize("layout", ["yearly", "yearly_spilling", "one_file", "store"])
+def test_unit_observations_of_a_season_crossing_new_year_come_from_two_years(tmp_path, monkeypatch, layout):
+    """Season 2020 (to 31 January 2021) is read from the files of 2020 and 2021, however the days are kept; a season
+    inside a year reads its year as before."""
+    whole = _unit_days("2020-01-01", "2021-12-31")
+    units = UnitsSpec(mode="cells")
+    if layout == "one_file":
+        whole.to_netcdf(tmp_path / "all.nc")
+        obs = obs_spec(dir=str(tmp_path), file_pattern=("all.nc",), var="precip", units=units)
+    elif layout == "store":
+        whole.to_zarr(tmp_path / "obs.zarr")
+        obs = obs_spec(dir=str(tmp_path / "obs.zarr"), var="precip", units=units)
+    else:   # a file a year; a spilling one holds the next year's January too
+        for year in (2020, 2021):
+            last = f"{year + 1}-01-31" if layout == "yearly_spilling" else f"{year}-12-31"
+            whole.sel(time=slice(f"{year}-01-01", last)).to_netcdf(tmp_path / f"adm3_{year}.nc")
+        obs = obs_spec(dir=str(tmp_path), file_pattern=("adm3_{}.nc",), var="precip", units=units)
+    flat = {**ONSET, "obs_dir": str(tmp_path), "obs_file_pattern": ["x_{}.nc"], "obs_var": "precip", "units_mode": "cells"}
+    read = observations_io.ObsRead(obs, area_spec(), options_spec(), Selection(), onset_setup(flat), (), None)
+    monkeypatch.setattr(observations_io, "crossing_season_end", lambda setup, year: np.datetime64(f"{year + 1}-01-31"))
+
+    season = observations_io.observation_season(2020, read)
+
+    times = pd.DatetimeIndex(season["time"].values)
+    assert times[0] == pd.Timestamp("2020-01-01") and times[-1] == pd.Timestamp("2021-01-31")
+    assert times.is_unique and times.is_monotonic_increasing and len(times) == 366 + 31
+    want = whole["precip"].sel(time=slice("2020-01-01", "2021-01-31"), adm3_name=list(season["unit"].values))
+    np.testing.assert_array_equal(season.values, want.values)
+    monkeypatch.setattr(observations_io, "crossing_season_end", lambda setup, year: None)
+    inside = observations_io.observation_season(2020, read)
+    assert pd.DatetimeIndex(inside["time"].values)[-1] == pd.Timestamp("2020-12-31")
+
+
 # --------------------------------------------------------------------------------------------------- forecasts
 
 def write_model_year(path, year, ensemble):
