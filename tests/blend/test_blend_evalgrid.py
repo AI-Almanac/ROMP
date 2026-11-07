@@ -17,6 +17,7 @@ from hcwf.blend import TrainedBlend
 from hcwf.blend.training import train
 from hcwf.errors import IncompatibleForecast
 from hcwf.io.grids import attach, source_grids
+from hcwf.spatial import evalgrid
 
 LATS, LONS = [10.0, 10.25], [77.0, 77.25]
 FINE_LATS, FINE_LONS = [9.9375, 10.0625, 10.1875, 10.3125], [76.9375, 77.0625, 77.1875, 77.3125]
@@ -163,9 +164,21 @@ def test_a_blend_on_one_grid_stores_that_grid_and_refuses_a_finer_one_it_was_not
     _same_numbers(blend.forecast({"ens": fine}, workers=1).weekly_table, blend.forecast({"ens": coarse}, workers=1).weekly_table)
 
 
+def test_a_blend_on_one_grid_refuses_a_shifted_or_coarser_file_with_a_fix_naming_both_grids(one_grid, tmp_path):
+    """The refusal of a grid is worded once, whether the blend was trained on one grid or on an evaluation grid."""
+    _, _, blend, _ = one_grid
+    for name, lats, lons in (("shifted", [10.05, 10.3], LONS), ("coarse", [10.0, 10.5, 11.0], [77.0, 77.5, 78.0])):
+        live = _write_live(tmp_path / name, lats, lons)
+        with pytest.raises(IncompatibleForecast) as refused:
+            blend.forecast({"ens": live}, workers=1)
+        message = refused.value.problems[0]
+        assert "the live file's grid" in message and "Fix: " in message and "another resolution" not in message
+        assert evalgrid.describe(lats, lons) in message and evalgrid.describe(LATS, LONS) in message
+
+
 def test_a_blend_saved_before_the_grid_was_stored_still_loads_and_checks_the_files_own_grid(one_grid, tmp_path):
     """Without grid.json the grid is unknown: the live file's own cells are read, and its grid must be the training
-    files' (the signature): a finer file is refused as another resolution, which is the safer reading."""
+    files' (the signature): a finer file is refused, with a Fix naming both grids and saying to retrain."""
     _, _, new, path = one_grid
     old = tmp_path / "old.blend"
     with zipfile.ZipFile(path) as archive:
@@ -182,8 +195,12 @@ def test_a_blend_saved_before_the_grid_was_stored_still_loads_and_checks_the_fil
     pd.testing.assert_frame_equal(blend.forecast({"ens": coarse}, workers=1).weekly_table,
                                   new.forecast({"ens": coarse}, workers=1).weekly_table)
     fine = _write_live(tmp_path / "fine", FINE_LATS, FINE_LONS)
-    with pytest.raises(IncompatibleForecast, match="ens: 2013.nc: .*another resolution"):
+    with pytest.raises(IncompatibleForecast, match="ens: 2013.nc: the live file's grid .*cannot be put on the grid.*"
+                                                   "Fix: .*retrain it to allow finer files") as refused:
         blend.forecast({"ens": fine}, workers=1)
+    message = refused.value.problems[0]
+    assert "another resolution" not in message
+    assert evalgrid.describe(FINE_LATS, FINE_LONS) in message and evalgrid.describe(LATS, LONS) in message
 
 
 def test_listed_forecast_files_have_their_grids_looked_at(tmp_path):

@@ -1697,8 +1697,7 @@ def signature_differences(trained: dict, live: dict, *, fewer_members: bool = Fa
         elif need is not None:
             have_step, need_step = _grid_step(have), _grid_step(need)
             if None not in (have_step, need_step) and have_step != need_step:
-                out.append(f"{label} every {_degrees(have_step)}, trained on every {_degrees(need_step)} "
-                           "(another resolution)")
+                out.append(f"{label} every {_degrees(have_step)}, trained on every {_degrees(need_step)}")
             elif set(need) - set(have):
                 out.append(f"{label} {_span(have)}, trained on {_span(need)}: the trained domain is not covered")
     return out

@@ -13,7 +13,8 @@ Steps (each its own process; the oracle's in onset_blending's environment when O
     old       hcwf loads that trained.blend (onset_blending's format) and forecasts the same scenarios
     new       hcwf trains the same configs, saves its own trained.blend, loads it and forecasts them
     compare   every forecast file byte for byte (CSV; the NetCDF of hcwf's must agree with its CSV), every refusal
-              with the same reasons, in the three results
+              with the same reasons, in the three results; a refused grid is refused by exactly the same files, hcwf
+              in its own words (a Fix naming both grids)
 
 The oracle step is reused from the oracle cache (tests/blend/_oracle_cache.py: keyed by onset_blending's commit,
 environment and this script; ``HCWF_ORACLE_REFRESH=1`` recomputes); the hcwf steps always run.
@@ -57,6 +58,9 @@ SCENARIOS = {
     "other_issue_hour_refused": ("hour.nc", None, False),
     "outside_season_refused": ("2013.nc", "2013-09-01", False),
 }
+GRID_REFUSED = ("other_grid_refused",)
+"""The refusals of a grid: hcwf must refuse exactly the files onset_blending refuses, in its own wording (a Fix naming both
+grids) instead of onset_blending's."""
 REFUSED_ONLY = ("fewer_members_refused", "short_leads_refused", "other_grid_refused", "no_units_refused",
                 "other_issue_hour_refused", "outside_season_refused")
 
@@ -180,13 +184,25 @@ def finish(out: Path, meta: dict) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def scenario_differences(first: Path, second: Path) -> list[str]:
-    """What differs between two scenario folders: a forecast's CSV files byte for byte, a refusal's reasons."""
+def scenario_differences(first: Path, second: Path, reasons: bool = True) -> list[str]:
+    """What differs between two scenario folders: a forecast's CSV files byte for byte, a refusal's reasons.
+
+    With ``reasons`` False only whether the forecast was refused is compared, not the reasons' text.
+    """
     names_a, names_b = {p.name for p in first.iterdir()}, {p.name for p in second.iterdir()}
     csv_a, csv_b = {n for n in names_a if n.endswith((".csv", ".json"))}, {n for n in names_b if n.endswith((".csv", ".json"))}
     if csv_a != csv_b:
         return [f"files {sorted(csv_a ^ csv_b)} only in one"]
-    return [f"{n}: contents differ" for n in sorted(csv_a) if (first / n).read_bytes() != (second / n).read_bytes()]
+    return [f"{n}: contents differ" for n in sorted(csv_a)
+            if (reasons or n != "refused.json") and (first / n).read_bytes() != (second / n).read_bytes()]
+
+
+def grid_refusal_differences(folder: Path) -> list[str]:
+    """hcwf's own wording of a refused grid: every reason names both grids and ends in a Fix (not onset_blending's text)."""
+    reasons = json.loads((folder / "refused.json").read_text())
+    return [f"not a Fix naming both grids: {reason}" for reason in reasons
+            if not ("the live file's grid (" in reason and "cannot be put on the grid the blend was trained on (" in reason
+                    and ". Fix: " in reason and "another resolution" not in reason)]
 
 
 def netcdf_matches_csv(folder: Path) -> list[str]:
@@ -214,7 +230,10 @@ def compare(oracle: Path, old: Path, new: Path) -> list[str]:
             reference = oracle / config / "forecasts" / scenario
             for label, other in (("hcwf from onset_blending's file", old), ("hcwf's own", new)):
                 folder = other / config / "forecasts" / scenario
-                found += [f"{config}/{scenario} ({label}): {p}" for p in scenario_differences(reference, folder)]
+                found += [f"{config}/{scenario} ({label}): {p}"
+                          for p in scenario_differences(reference, folder, reasons=scenario not in GRID_REFUSED)]
+                if scenario in GRID_REFUSED and (folder / "refused.json").exists():
+                    found += [f"{config}/{scenario} ({label}): {p}" for p in grid_refusal_differences(folder)]
             if scenario in REFUSED_ONLY and not (reference / "refused.json").exists():
                 found.append(f"{config}/{scenario}: onset_blending did not refuse it")
             if scenario not in REFUSED_ONLY and (reference / "refused.json").exists():

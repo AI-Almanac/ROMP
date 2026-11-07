@@ -64,7 +64,7 @@ def test_a_file_like_the_training_files_matches(tmp_path):
         ({"leads": 2}, "lead days [1, 2], trained on [1, 2, 3]"),
         ({"hour": 12}, "issue hour (UTC) [12], trained on [0]"),
         ({"units": None}, "rainfall units 'undeclared (x1)', trained on 'mm'"),
-        ({"lat": (10.0, 10.5)}, "latitudes every 0.5°, trained on every 0.25° (another resolution)"),
+        ({"lat": (10.0, 10.5)}, "latitudes every 0.5°, trained on every 0.25°"),
         ({"lat": (10.0,)}, "latitudes 10–10, trained on 10–10.25: the trained domain is not covered"),
         ({"members": 0}, "members None, trained on [0, 1, 2, 3]"),
         ({"method": "mean"}, "daily aggregation"),

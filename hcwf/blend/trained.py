@@ -50,7 +50,7 @@ from hcwf.config.datasets import is_zarr, resolve_paths
 from hcwf.io import stores
 from hcwf.spatial import evalgrid
 
-__all__ = ["TrainedBlend"]
+__all__ = ["TrainedBlend", "grid_refusal"]
 
 
 log = logging.getLogger(__name__)
@@ -488,10 +488,39 @@ class TrainedGrid:
         why = evalgrid.source_problem(self.grid, *self.cell_lat_lon, lat, lon)
         if why is None:
             return []
-        return [f"{name}: the live file's grid ({evalgrid.describe(lat, lon)}) cannot be put on the grid the blend "
-                f"was trained on ({evalgrid.describe(self.grid.lat, self.grid.lon)}, the grid of {self.grid.source}): "
-                f"{why}. Fix: forecast from files on the trained grid, or on a finer grid that covers it (it is "
-                "averaged onto the trained grid conservatively); otherwise retrain the blend on this grid"]
+        return [grid_refusal(name, (lat, lon), (self.grid.lat, self.grid.lon), f"the grid of {self.grid.source}", why)]
+
+
+def grid_refusal(name: str, live: tuple, trained: tuple, source: str, why: str, *, stored: bool = True) -> str:
+    """Return the message that refuses a live file's grid, naming both grids and what to do (the one wording of every grid refusal).
+
+    Parameters
+    ----------
+    name : str
+        What the message is about (the model and, for a file, its name).
+    live : tuple of (array_like, array_like)
+        The latitudes and longitudes of the live file's grid.
+    trained : tuple of (array_like, array_like)
+        The latitudes and longitudes of the grid the blend was trained on.
+    source : str
+        Whose grid the trained one is, for the message.
+    why : str
+        What is wrong, in a clause (`hcwf.spatial.evalgrid.source_problem`).
+    stored : bool, default True
+        Whether the blend stores its grid. A blend saved without one takes only files on the grid of its training files, and
+        is retrained to take finer ones.
+
+    Returns
+    -------
+    str
+        The message, ending in its Fix.
+    """
+    fix = ("forecast from files on the trained grid, or on a finer grid that covers it (it is averaged onto the trained "
+           "grid conservatively); otherwise retrain the blend on this grid" if stored else
+           "forecast from files on the trained grid; this blend was saved before its grid was stored, so it takes no "
+           "finer files: retrain it to allow finer files (they are then averaged onto the trained grid conservatively)")
+    return (f"{name}: the live file's grid ({evalgrid.describe(*live)}) cannot be put on the grid the blend was trained "
+            f"on ({evalgrid.describe(*trained)}, {source}): {why}. Fix: {fix}")
 
 
 def _digest(table: pd.DataFrame) -> str:

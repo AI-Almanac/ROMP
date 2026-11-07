@@ -27,10 +27,10 @@ from hcwf.blend import features, training
 from hcwf.blend.design import formula_columns
 from hcwf.metrics.probabilistic import later_probability
 from hcwf.blend.recipe import CLIMATOLOGY_FEATURE, blend_season_start
+from hcwf.blend.trained import grid_refusal
 from hcwf.config import detect as dataset_detect
 from hcwf.errors import IncompatibleForecast
 from hcwf.references import kde
-from hcwf.spatial import evalgrid
 
 __all__ = ["Forecast", "parse_forecast_arguments", "run"]
 
@@ -274,9 +274,9 @@ def check_files(blend, forecasts: dict[str, list[Path]], *, fewer_members: bool 
                 problems.append(f"{name}: {Path(path).name}: {exc}")
                 continue
             dates += issued
-            differences = dataset_detect.signature_differences(
-                blend.signatures[name], live, fewer_members=fewer_members,
-                grid=_compare_grids(blend, name, f"{name}: {Path(path).name}", live, problems))
+            _compare_grids(blend, name, f"{name}: {Path(path).name}", live, problems)
+            differences = dataset_detect.signature_differences(blend.signatures[name], live, fewer_members=fewer_members,
+                                                               grid=False)
             if differences:
                 problems.append(f"{name}: {Path(path).name}: " + "; ".join(differences))
         if held is not None:
@@ -286,12 +286,13 @@ def check_files(blend, forecasts: dict[str, list[Path]], *, fewer_members: bool 
     return problems
 
 
-def _compare_grids(blend, name: str, label: str, live: dict, problems: list[str]) -> bool:
+def _compare_grids(blend, name: str, label: str, live: dict, problems: list[str]) -> None:
     """Check a live file's grid against the grid the blend stored, adding what is wrong to ``problems``.
 
     A file on the stored grid, or on a finer grid that covers the cells the blend uses (it is averaged onto them), is
-    accepted. Any other is refused: with the stored grid and the file's named in a Fix, or, when the model was trained
-    on the stored grid itself, in the words of the signature check (onset_blending's), which does the same for it.
+    accepted. Any other is refused with a Fix that names the trained grid and the file's (`hcwf.blend.trained.grid_refusal`).
+    A blend saved before its grid was stored takes only files on the grid of its training files (the signature's lat and
+    lon): a finer file is refused too, and the Fix names the training files' grid and says to retrain.
 
     Parameters
     ----------
@@ -305,25 +306,19 @@ def _compare_grids(blend, name: str, label: str, live: dict, problems: list[str]
         The live file's signature (its ``lat`` and ``lon``).
     problems : list of str
         Filled with the problems found here.
-
-    Returns
-    -------
-    bool
-        Whether `hcwf.config.detect.signature_differences` should still compare the grids itself (the blend has no
-        stored grid, or the file is refused and the model was trained on the stored grid).
     """
     stored = blend.grid
-    if stored is None or stored.grid is None or blend.frozen_units[name].grid is None:
-        return True   # saved before the grid was stored: the file's own cells must be the training files'
-    refused = stored.problems(label, live.get("lat"), live.get("lon"))
-    if not refused:
-        return False
-    trained = blend.signatures[name]
-    if trained.get("lat") is not None and trained.get("lon") is not None and evalgrid.on_grid(
-            stored.grid, trained["lat"], trained["lon"]):
-        return True
-    problems += refused
-    return False
+    if stored is not None and stored.grid is not None and blend.frozen_units[name].grid is not None:
+        problems += stored.problems(label, live.get("lat"), live.get("lon"))
+        return
+    trained = blend.signatures[name]   # saved before the grid was stored: the file's own cells must be the training files'
+    if any(trained.get(key) is None or live.get(key) is None for key in ("lat", "lon")):
+        return
+    wrong = dataset_detect.signature_differences({key: trained[key] for key in ("lat", "lon")},
+                                                 {key: live[key] for key in ("lat", "lon")})
+    if wrong:
+        problems.append(grid_refusal(label, (live["lat"], live["lon"]), (trained["lat"], trained["lon"]),
+                                     "the grid of its training files", "; ".join(wrong), stored=False))
 
 
 def _issue_problems(blend, issue_date: dt.date | None, held: dict[str, list[dt.date]]):
