@@ -28,6 +28,7 @@ from hcwf.config.onset import forecast_reach
 from hcwf.io.stores import forecast_sources, open_forecast
 from hcwf.onset.ingest import IngestInfo, ingest_forecast_info
 from hcwf.parallel import reader_count
+from hcwf.references.kde import season_years
 from hcwf.spatial.onto_units import declared_scale, read_units, select_units
 from hcwf.spatial.evalgrid import region_read
 from hcwf.spatial.select import area_box, implicit_keep, scale_in_place
@@ -44,7 +45,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from hcwf.config.onset import OnsetSetup
 
 __all__ = [
-    "UnitForecast", "forecast_of", "forecast_year_bytes", "ingest_forecast", "init_dates", "initialization_dates",
+    "UnitForecast", "forecast_of", "forecast_year_bytes", "season_sources", "ingest_forecast", "init_dates",
+    "initialization_dates",
 ]
 
 
@@ -157,6 +159,10 @@ def init_dates(year, date_filter_year, init_days, start_date, end_date):
     These are the days between ``start_date`` and ``end_date`` (month and day only) whose weekday in ``date_filter_year``
     is in ``init_days``, moved to ``year``.
 
+    A window that crosses New Year (``end_date`` before ``start_date`` in the year, such as 1 October to 31 January) gives
+    the dates from the start in ``year`` and those up to the end in ``year + 1``: it is the season of ``year``, the year it
+    starts, and the weekdays of its part after New Year are counted in ``date_filter_year + 1``.
+
     Parameters
     ----------
     year : int
@@ -175,17 +181,19 @@ def init_dates(year, date_filter_year, init_days, start_date, end_date):
     pandas.DatetimeIndex
         The initialization dates in ``year``, ascending.
     """
-    start_MMDD = start_date[1:]
-    end_MMDD = end_date[1:]
+    start_MMDD = tuple(start_date[1:])
+    end_MMDD = tuple(end_date[1:])
+    crossing = end_MMDD < start_MMDD
 
     start_date = datetime(date_filter_year, *start_MMDD)
-    end_date = datetime(date_filter_year, *end_MMDD)
+    end_date = datetime(date_filter_year + crossing, *end_MMDD)
     date_range = pd.date_range(start_date, end_date, freq='D')
 
     filtered_dates = date_range[date_range.weekday.isin(init_days)]
 
-    # Convert to the requested year
-    filtered_dates_yr = pd.to_datetime(filtered_dates.strftime(f'{year}-%m-%d'))
+    # Convert to the requested year (the part after New Year of a crossing window to the next one)
+    filtered_dates_yr = pd.to_datetime([f'{year + (d.year - date_filter_year)}-{d.month:02d}-{d.day:02d}'
+                                        for d in filtered_dates])
 
     return filtered_dates_yr
 
@@ -209,6 +217,41 @@ def initialization_dates(year, ev):
         The dates (see `init_dates`).
     """
     return init_dates(year, ev.date_filter_year, ev.init_days, ev.start_date, ev.end_date)
+
+
+def season_sources(year, model, select, dates) -> list:
+    """Return what holds the forecasts of a season of ``year``: the year's sources and, for a crossing season, the next year's.
+
+    A season crossing New Year (``dates`` reach into ``year + 1``, see `init_dates`) has its January issues in the
+    file of the next year when files hold a calendar year each; a zarr store is one source. A next year without a file
+    leaves the season as far as the year's files go.
+
+    Parameters
+    ----------
+    year : int
+        The season's year.
+    model : hcwf.config.model.ModelSpec
+        The forecast source.
+    select : hcwf.config.model.Selection
+        The run's selection settings (the files).
+    dates : pandas.DatetimeIndex
+        The issue dates of the season (`initialization_dates`).
+
+    Returns
+    -------
+    list
+        ``[None]`` for a zarr store, else the file paths of the year followed by those of the next year the season needs
+        (`hcwf.io.stores.forecast_sources` raises ``FileNotFoundError`` when the year itself has none).
+    """
+    sources = forecast_sources(year, model.dir, model.file_pattern, select.model_paths, select.model_files_years)
+    if sources != [None] and (dates.year > year).any():
+        try:
+            following = forecast_sources(year + 1, model.dir, model.file_pattern, select.model_paths,
+                                         select.model_files_years)
+        except FileNotFoundError:
+            return sources
+        sources = sources + [path for path in following if path not in sources]
+    return sources
 
 
 def _forecast_on_units(da, spec: UnitsSpec, keep_ids, unit_cvt):
@@ -267,8 +310,8 @@ def _load_forecast(year, read: ForecastRead):
         No file has a wanted initialization time.
     """
     model, ev, select = read.model, read.ev, read.select
-    sources = forecast_sources(year, model.dir, model.file_pattern, select.model_paths, select.model_files_years)
     dates = initialization_dates(year, ev)
+    sources = season_sources(year, model, select, dates)
     spec = model.units
     parts = []
     for file_path in sources:
@@ -295,6 +338,9 @@ def _load_forecast(year, read: ForecastRead):
     if not parts:
         raise ValueError(f"No matching initialization times found for year {year}")
     da = parts[0] if len(parts) == 1 else xr.concat(parts, dim="init_time").sortby("init_time")
+    if (dates.year > year).any() and len(parts) > 1:   # a crossing season: a January issue may be in two files
+        _, first = np.unique(da["init_time"].values, return_index=True)
+        da = da.isel(init_time=first)
     return da if spec is not None else scale_in_place(da, model.unit_cvt)   # units are scaled as they are averaged
 
 
@@ -664,7 +710,8 @@ class UnitForecast:
         Keep only the issues on these days (dates or ISO texts); None keeps all.
     select : hcwf.config.model.Selection, default NO_SELECTION
         Picks the lead days (``first_lead``, ``last_lead``, ``rain_horizon``), members (``max_member``,
-        ``member_ids``) and, for a zarr store, the years of its issues (``model_files_years``).
+        ``member_ids``) and, for a zarr store, the years of its issues (``model_files_years``, counted as season years
+        when ``season`` is set).
 
     Attributes
     ----------
@@ -722,7 +769,9 @@ class UnitForecast:
                 da = select_members(da, at_most=select.max_member, among=select.member_ids, where=name)
             self.issues = pd.DatetimeIndex(da["init_time"].values).normalize().to_numpy()
             if store and select.model_files_years:   # the years of a store that are read, as the files of a year are
-                keep = np.flatnonzero(pd.DatetimeIndex(self.issues).year.isin(list(select.model_files_years)))
+                years = (pd.DatetimeIndex(self.issues).year.to_numpy() if select.season is None
+                         else season_years(self.issues, *select.season))   # a season's year is the year it starts
+                keep = np.flatnonzero(np.isin(years, list(select.model_files_years)))
                 da, self.issues = da.isel(init_time=keep), self.issues[keep]
             if issue_dates is not None:
                 wanted = np.array([np.datetime64(d, "D") for d in issue_dates])

@@ -259,6 +259,64 @@ def test_a_unit_forecast_reads_the_same_from_a_model_spec_and_from_flat_keys(tmp
     np.testing.assert_array_equal(np.concatenate(runs), np.concatenate(old_runs))
 
 
+# ------------------------------------------------------------------------- a season crossing New Year: its issues
+
+def _oct_feb_issues(year):
+    """The issues of the season of ``year``: every day of October of ``year`` to February of the next year, weekly."""
+    return pd.date_range(f"{year}-10-01", f"{year + 1}-02-28", freq="7D")
+
+
+def test_the_issues_of_a_crossing_season_are_in_the_year_it_starts(tmp_path):
+    ev = evaluation_spec(start_date=(2020, 10, 1), end_date=(2021, 1, 31), init_days=tuple(range(7)), date_filter_year=2020)
+    got = forecasts_io.initialization_dates(2020, ev)
+    assert got[0] == pd.Timestamp("2020-10-01") and got[-1] == pd.Timestamp("2021-01-31") and len(got) == 123
+    assert got.is_monotonic_increasing and got.is_unique
+    mondays = forecasts_io.initialization_dates(2021, evaluation_spec(start_date=(2021, 10, 1), end_date=(2022, 1, 31),
+                                                                      init_days=(0,), date_filter_year=2021))
+    assert set(mondays.weekday) == {0} and mondays[0].year == 2021 and mondays[-1].year == 2022
+    inside = forecasts_io.initialization_dates(2020, evaluation_spec())   # May to July: the issues of the year, as before
+    assert set(inside.year) == {2020} and inside[0] >= pd.Timestamp("2020-05-01")
+
+
+@pytest.mark.parametrize("layout", ["store", "files"])
+def test_a_benchmark_keeps_the_january_issues_of_a_crossing_season(tmp_path, layout):
+    for year in (2020, 2021):   # a file a calendar year: the January issues of season 2020 are in the file of 2021
+        issues = [d for d in pd.date_range(f"{year}-01-01", f"{year}-12-31") if d.weekday() == 0]
+        write_forecast(tmp_path / f"{year}.nc", issues, members=2, days=14, lats=LAT[:2], lons=LON[:2])
+    where = tmp_path
+    if layout == "store":
+        where = tmp_path / "all.zarr"
+        xr.concat([xr.open_dataset(tmp_path / f"{y}.nc").load() for y in (2020, 2021)], dim="time").to_zarr(where)
+    ev = evaluation_spec(start_date=(2020, 10, 1), end_date=(2021, 1, 31), init_days=(0,), date_filter_year=2020,
+                         max_forecast_day=None, members=None)
+    model = model_spec(dir=str(where), dims=(("member", "number"), ("step", "day")))
+    cube = forecasts_io.load_forecast(2020, model, ev, area_spec(), options_spec(), None, ensemble=True)
+    got = pd.DatetimeIndex(cube["init_time"].values)
+    assert list(got) == list(forecasts_io.initialization_dates(2020, ev))
+    assert got.max() == pd.Timestamp("2021-01-25") and got.min() == pd.Timestamp("2020-10-05")
+    assert (got.year == 2021).sum() == 4 and not got.duplicated().any()
+
+
+def test_a_store_of_a_crossing_blend_season_keeps_the_issues_by_season_year(tmp_path):
+    issues = list(_oct_feb_issues(2020)) + list(_oct_feb_issues(2021))
+    path = write_forecast(tmp_path / "f.nc", issues, members=2, days=6, lats=LAT[:2], lons=LON[:2])
+    xr.open_dataset(path).load().to_zarr(tmp_path / "f.zarr")
+    model = model_spec(dims=(("member", "number"), ("step", "day")))
+    units = UnitsSpec(mode="cells")
+
+    def kept(**select):
+        with forecasts_io.UnitForecast(str(tmp_path / "f.zarr"), model, units, select=Selection(**select)) as f:
+            return pd.DatetimeIndex(f.issues)
+
+    by_season = kept(model_files_years=(2020,), season=("10-01", "02-28"))
+    assert by_season.min() == pd.Timestamp("2020-10-01") and by_season.max() == pd.Timestamp("2021-02-25")
+    assert (by_season.year == 2021).sum() > 0 and len(by_season) == len(_oct_feb_issues(2020))
+    by_calendar = kept(model_files_years=(2020,))   # no season: the calendar year, as a file of a year
+    assert set(by_calendar.year) == {2020}
+    inside = kept(model_files_years=(2020,), season=("05-01", "07-31"))   # a season inside a year: the calendar year
+    assert set(inside.year) == {2020}
+
+
 # --------------------------------------------------------------------------------------------------- thresholds
 
 def test_thresholds_read_the_same_from_flat_keys(tmp_path):
@@ -347,7 +405,7 @@ def test_the_selection_names_every_selection_key_the_old_readers_took():
     passes it through the Selection."""
     old_extras = {"keep_unit_ids", "member_ids", "max_member", "issue_dates", "first_lead", "last_lead",
                   "model_files_years", "obs_files_years", "model_paths", "grid_point", "lat_select", "lon_select",
-                  "land_only", "shp_only", "reference_onset", "rain_horizon", "check_units"}
+                  "land_only", "shp_only", "reference_onset", "rain_horizon", "check_units", "season"}
     assert old_extras == set(typed_io.SELECTION_KWARGS.values())
     got = typed_io.reader_inputs({"keep_unit_ids": ["a"], "lat_select": 1.0, "land_only": False})
     assert got.select == Selection(keep_unit_ids=["a"], lat=1.0, land_only=False)

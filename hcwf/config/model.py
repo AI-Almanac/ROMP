@@ -615,6 +615,9 @@ class Selection:
     """The last lead day to select from the forecast files."""
     model_files_years: Any = None
     """The years of the forecast files to use."""
+    season: Any = None
+    """The ``(season start, last issue day)`` pair of a blend's season, ``"MM-DD"`` each: a store's issues are then kept by their
+    season year (`hcwf.references.kde.season_years`) instead of their calendar year."""
     obs_files_years: Any = None
     """The years of the observation files to use."""
     model_paths: Any = None

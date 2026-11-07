@@ -964,7 +964,7 @@ class ReferenceOnset:
             raise ValueError("ref_onset file needs a 'year_col' and/or 'unit_col' to key on.")
         return cls(table=table[keys + ["ref_onset_date"]].drop_duplicates())
 
-    def dates(self, unit_ids, years) -> np.ndarray:
+    def dates(self, unit_ids, years, season_start=None) -> np.ndarray:
         """Return the reference onset date of each ``(unit, year)`` pair, row by row.
 
         A computed field needs ``unit_ids`` to be its unit coordinate (a ``unit`` dim) and gives each year's Jan 1 plus
@@ -975,7 +975,11 @@ class ReferenceOnset:
         unit_ids : array_like of str
             The unit id of each row.
         years : array_like of int
-            The year of each row.
+            The season's year of each row.
+        season_start : str, optional
+            The start of a season that crosses New Year, ``"MM-DD"``. A fixed month-day before it falls in the next calendar
+            year (the season of 2020 starting on 1 October holds 15 January 2021); None, or a season inside one calendar
+            year, takes the month-day in the row's year.
 
         Returns
         -------
@@ -992,6 +996,8 @@ class ReferenceOnset:
         none = np.full(len(years), np.datetime64("NaT"), dtype="datetime64[ns]")
         if self.month_day is not None:
             distinct, codes = np.unique(years, return_inverse=True)
+            if season_start is not None and self.month_day < season_start:   # in the season's next calendar year
+                distinct = distinct + 1
             dates = pd.to_datetime(pd.Series([f"{y}-{self.month_day}" for y in distinct]), errors="coerce").to_numpy()
             return dates[codes].astype("datetime64[ns]")
         if self.computed is not None:

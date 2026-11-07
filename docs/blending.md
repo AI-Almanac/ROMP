@@ -42,7 +42,7 @@ blend:
     ens: {lead_days: [1, 40], rain_predictors: [{agg: diff}]}
 ```
 
-Observations and models are read as the benchmark reads them (for a season crossing New Year, the observations of season year Y are read from the files, or the store, of Y and Y+1): `path` is a folder of yearly files (`file_pattern`, `{}` is the year), a zarr store holding every year (`path: data/obs.zarr`), or `paths` lists files. The same dataset entries therefore work for a benchmark and a blend, and a model's forecasts may be one zarr store of all years (training reads the store's issues of the `evaluation` years, `start_date` to `end_date`, as the benchmark does; yearly files are read whole):
+Observations and models are read as the benchmark reads them (for a season crossing New Year, the observations of season year Y are read from the files, or the store, of Y and Y+1): `path` is a folder of yearly files (`file_pattern`, `{}` is the year), a zarr store holding every year (`path: data/obs.zarr`), or `paths` lists files. The same dataset entries therefore work for a benchmark and a blend, and a model's forecasts may be one zarr store of all years (training reads the store's issues of the `evaluation` years, `start_date` to `end_date`, as the benchmark does, by season year: for a season crossing New Year the January issues of season 2020 are kept when 2020 is asked for; yearly files are read whole):
 
 ```yaml
 observations: {path: /path/to/observations.zarr}

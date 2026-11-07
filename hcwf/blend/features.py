@@ -285,7 +285,9 @@ def forecast_starts(fixed_cutoff, reference: ReferenceOnset | None, issues, ids,
         else:
             years = (pd.DatetimeIndex(issues).year.to_numpy(dtype=int) if season is None
                      else kde.season_years(np.asarray(issues, dtype="datetime64[ns]"), *season))
-            dates = reference.dates(np.tile(np.asarray(ids).astype(str), len(issues)), np.repeat(years, len(ids)))
+            crossing = season is not None and season[1] < season[0]
+            dates = reference.dates(np.tile(np.asarray(ids).astype(str), len(issues)), np.repeat(years, len(ids)),
+                                    season[0] if crossing else None)
             starts["ref"] = xr.DataArray(dates.reshape(len(issues), len(ids)), dims=("init_time", "unit"))
     return starts
 
@@ -472,15 +474,16 @@ def forecast(rc, recipe: Recipe, model: str, thresholds, reference, *, keep_ids=
     units = units if units is not None else source.units
     run = replace(rc, onset_options=replace(rc.onset_options, missing=recipe.onset.forecast_missing,
                                             horizon=rc.onset_options.horizon or "truncate"))
+    season = (blend_season_start(setup), recipe.climatology.issue_end)   # the year of an issue is its season's year
     select = Selection(
         first_lead=spec.lead_days[0], last_lead=spec.lead_days[1], max_member=spec.max_member,
         member_ids=None if member_ids is None else [int(m) for m in member_ids],
         rain_horizon=(spec.rain_horizon.max_day, spec.rain_horizon.policy), check_units=False,
         keep_unit_ids=None if keep_ids is None else sorted(keep_ids),
         issue_dates=None if issue_dates is None else tuple(issue_dates),
-        model_files_years=None if not years else tuple(sorted(years)))
+        model_files_years=None if not years else tuple(sorted(years)),
+        season=season)
     series, keep_days = _forecast_needs(recipe, spec, needed_only)
-    season = (blend_season_start(setup), recipe.climatology.issue_end)   # the year of an issue is its season's year
     infos = [_forecast_file_info(path, case, select, units) for path in sources]
     files = [(path, info) for path, info in zip(sources, infos) if info is not None]
     if not files:

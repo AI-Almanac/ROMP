@@ -430,7 +430,7 @@ is refitted without its own onset. HCWF trains on the observed onsets of
 counted from 1 January of the season's year (an onset in January of the following year counts on past
 31 December, so seasons crossing New Year work) with 29 February sharing 1 March. A blend labels every issue, sample and
 fold with the season's year (`hcwf.references.kde.season_years`: the year the season starts, so 5 January 2021 of a season
-starting 1 October is in 2020), the same label the KDE counts days by. Probabilistic pairs hold the
+starting 1 October is in 2020), the same label the KDE counts days by (a zarr store of forecasts keeps the issues of the years asked for by this label, so the January issues of season 2020 are kept for 2020; a month-day reference onset before the season start is in the next calendar year of the season). Probabilistic pairs hold the
 bin probabilities (Before is zero when the bins start at lead 1) with infinite
 member counts, so the fair corrections vanish; the deterministic forecast is
 the first lead whose conditional CDF reaches 0.5 within `max_forecast_day`.

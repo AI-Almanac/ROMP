@@ -40,6 +40,7 @@ import xarray as xr
 
 from hcwf.cache import Store, file_identity
 from hcwf.io.forecasts import init_dates
+from hcwf.references.kde import season_years
 from hcwf.io.stores import forecast_sources as _year_sources
 from hcwf.io.stores import data_files, dataset_years, observation_source, open_data, open_store
 from hcwf.config.datasets import is_zarr
@@ -345,7 +346,11 @@ def _candidate_inits(times, kw: dict) -> np.ndarray:
     start, end, init_days = kw.get("start_date"), kw.get("end_date"), kw.get("init_days")
     years = kw.get("years")
     if years:
-        keep &= stamps.year.isin(list(years))
+        # a season's year is the year it starts: the January issues of a season crossing New Year are in the year before
+        in_years = (stamps.year if not (start and end) else
+                    season_years(stamps.to_numpy(), "-".join(f"{int(v):02d}" for v in start[1:]),
+                                 "-".join(f"{int(v):02d}" for v in end[1:])))
+        keep &= np.isin(in_years, list(years))
     if start and end and init_days is not None:
         filter_year = kw.get("date_filter_year") or start[0]
         keep &= stamps.isin(pd.DatetimeIndex([d for y in (years or sorted(set(stamps.year)))

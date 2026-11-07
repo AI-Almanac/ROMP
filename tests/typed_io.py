@@ -33,7 +33,8 @@ SELECTION_KWARGS = {"keep_unit_ids": "keep_unit_ids", "member_ids": "member_ids"
                     "issue_dates": "issue_dates", "first_lead": "first_lead", "last_lead": "last_lead", "model_files_years": "model_files_years",
                     "obs_files_years": "obs_files_years", "model_paths": "model_paths", "grid_point": "grid_point",
                     "lat": "lat_select", "lon": "lon_select", "land_only": "land_only", "shp_only": "shp_only",
-                    "reference_onset": "reference_onset", "rain_horizon": "rain_horizon", "check_units": "check_units"}
+                    "reference_onset": "reference_onset", "rain_horizon": "rain_horizon", "check_units": "check_units",
+                    "season": "season"}
 """Selection field -> the kwargs name the readers use."""
 CASE_FIELDS = ("case_name", "model", "model_var", "model_dir", "obs", "obs_var", "ref_model", "ref_model_var",
                "probabilistic", "members", "onset_percentage_threshold", "verification_window", "tolerance_days",

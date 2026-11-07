@@ -53,6 +53,16 @@ def test_the_reference_onset_of_a_table_is_looked_up_by_the_season_year_of_each_
     assert plain.values[:, 0].astype("datetime64[D]").tolist() == [dt.date(2020, 11, 20), dt.date(2021, 11, 25)]
 
 
+def test_a_month_day_reference_is_in_the_season_year_of_a_crossing_season():
+    reference = ReferenceOnset(month_day="01-15")
+    ids, years = np.array(["a", "a"]), np.array([2020, 2021])
+    got = reference.dates(ids, years, "10-01").astype("datetime64[D]").tolist()
+    assert got == [dt.date(2021, 1, 15), dt.date(2022, 1, 15)]        # January is in the season of the year before
+    assert reference.dates(ids, years).astype("datetime64[D]").tolist() == [dt.date(2020, 1, 15), dt.date(2021, 1, 15)]
+    december = ReferenceOnset(month_day="12-05").dates(ids, years, "10-01").astype("datetime64[D]").tolist()
+    assert december == [dt.date(2020, 12, 5), dt.date(2021, 12, 5)]   # after the start: the season's own year
+
+
 # -- the issue date of a forecast ------------------------------------------------------------------------------------
 
 def _blend(monkeypatch, start, end):
@@ -211,6 +221,24 @@ def test_the_weekly_year_is_the_season_year_so_a_cv_fold_keeps_a_whole_season(cr
     folds = set(result.evaluation.yearly["year"])
     assert folds == {2010, 2011, 2012, 2013}   # no fold for 2014: January 2014 is in the season of 2013
     assert set(frame["year"]) == folds
+
+
+def test_a_forecast_store_trains_the_same_blend_as_files_keeping_the_january_issues(crossing, tmp_path):
+    """The store's issues are kept by season year: those of January 2014 are in the season of 2013, an evaluation year."""
+    from hcwf.config.model import RunConfig
+
+    root, result, _ = crossing
+    parts = [xr.open_dataset(root / "ens" / f"{y}.nc").load() for y in FORECAST_YEARS]
+    xr.concat(parts, dim="time").to_zarr(tmp_path / "ens.zarr")
+    conversion = convert_blend(crossing_config(root))
+    conversion.mapping["onset"]["rule"]["season"] = {"from": "10-01", "to": "02-28"}
+    cfg = dict(resolve(conversion.mapping, write=False, tmp=Path(tempfile.mkdtemp(prefix="blend-run-"))).values)
+    cfg.update(cache_dir=str(tmp_path / "cache"), model_dir_list=(str(tmp_path / "ens.zarr"),), model_paths_list=(None,),
+               parallel_workers=1)
+    stored = train(RunConfig.from_flat(cfg))
+    frame = stored.inputs.weekly.frame()
+    assert (pd.to_datetime(frame["time"]) == pd.Timestamp("2014-01-07")).any()
+    pd.testing.assert_frame_equal(frame, result.inputs.weekly.frame())
 
 
 def test_a_forecast_for_a_january_issue_date_is_made_in_its_season(crossing):
