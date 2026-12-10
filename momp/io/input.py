@@ -5,7 +5,7 @@ import pandas as pd
 import xarray as xr
 from momp.utils.standard import dim_fmt, dim_fmt_model, dim_fmt_model_ensemble
 from momp.utils.region import region_select
-#from momp.lib.control import restore_args
+from momp.lib.control import select_member_labels
 from momp.utils.practical import restore_args
 
 #def set_dir(folder):
@@ -226,10 +226,10 @@ def get_forecast_probabilistic_twice_weekly(year, *, model_dir, model_var, date_
     #print("\n\n\n members = ", members)
     #print(type(members))
     #print(list(members))
-    if members:
-        #ds = ds.isel(member = members)
-        #ds = ds.isel(member = list(members) )
-        ds = ds.sel(member = list(members) )
+    if members is not None:
+        selected = select_member_labels(ds.member.values.tolist(), members)
+        if len(selected) != ds.sizes["member"] or list(selected) != ds.member.values.tolist():
+            ds = ds.sel(member=list(selected))
 
     #print("\n\nYYYYY ds raw ", ds.tp[1,1,1,...].values)
     #print("\n\n\n ds = ", ds)

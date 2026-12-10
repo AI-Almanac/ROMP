@@ -38,7 +38,7 @@ class Case:
     onset_rule_params: Optional[dict[str, Any]] = field(default=None)
 
     probabilistic: bool = field(default=False)
-    members: Optional[tuple[int, ...]] = field(default=None)
+    members: Optional[Union[int, tuple[int, ...]]] = field(default=None)
 
     onset_percentage_threshold: float = field(default=0.5)
     
@@ -103,6 +103,7 @@ class Setting:
     BS: bool = field(default=False)
     RPS: bool = field(default=False)
     AUC: bool = field(default=False)
+    Reliability: bool = field(default=True)
 
     skill_score: bool = field(default=False)
 
@@ -128,6 +129,7 @@ class Setting:
     
     obs_unit_cvt: Optional[float] = field(default=None)
     ref_model_unit_cvt: Optional[float] = field(default=None)
+    ref_model_dims: Optional[dict[str, str]] = field(default=None)
 
     #dir_in: str = field(default="data")
     dir_out: str = field(default="../output")

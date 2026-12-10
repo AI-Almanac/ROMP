@@ -16,14 +16,20 @@ def prepare_score_cache(**kwargs):
     parallel = kwargs.get('parallel')
     ref_model = kwargs["ref_model"]
 
-    forecast_obs_df_all = (
-        parallel_forecast_obs_pairs(**kwargs)
+    forecast_result = (
+        parallel_forecast_obs_pairs(return_consensus=True, **kwargs)
         if parallel
-        else multi_year_forecast_obs_pairs(**kwargs)
+        else multi_year_forecast_obs_pairs(return_consensus=True, **kwargs)
     )
+    if isinstance(forecast_result, tuple):
+        forecast_obs_df_all, consensus_onset_by_year, obs_onset_by_year = forecast_result
+    else:
+        forecast_obs_df_all = forecast_result
+        consensus_onset_by_year, obs_onset_by_year = None, None
 
     clim_onset = None
     climatology_obs_df_all = None
+    ref_obs_df_all = None
 
     if ref_model == "climatology":
         clim_onset = (
@@ -36,11 +42,30 @@ def prepare_score_cache(**kwargs):
             if parallel
             else multi_year_climatological_forecast_obs_pairs(clim_onset, **kwargs)
         )
+    elif ref_model:
+        kwargs_ref = {
+            **kwargs,
+            'model': ref_model,
+            'model_dir': kwargs['ref_model_dir'],
+            'model_var': kwargs['ref_model_var'],
+            'file_pattern': kwargs['ref_model_file_pattern'],
+            'unit_cvt': kwargs['ref_model_unit_cvt'],
+            'model_dims': kwargs.get('ref_model_dims'),
+            'members': None,
+        }
+        ref_obs_df_all = (
+            parallel_forecast_obs_pairs(**kwargs_ref)
+            if parallel
+            else multi_year_forecast_obs_pairs(**kwargs_ref)
+        )
 
     return {
         "_forecast_obs_df_all": forecast_obs_df_all,
+        "_consensus_onset_by_year": consensus_onset_by_year,
+        "_obs_onset_by_year": obs_onset_by_year,
         "_clim_onset": clim_onset,
         "_climatology_obs_df_all": climatology_obs_df_all,
+        "_ref_obs_df_all": ref_obs_df_all,
     }
 
 
@@ -196,20 +221,23 @@ def create_score_results(*, BS, RPS, AUC, skill_score,
     else:
         results["climatology_obs_df"] = None
 
-        kwargs_ref = {**kwargs,
-                      'model': ref_model,
-                      'model_dir': ref_model_dir,
-                      'model_var': ref_model_var,
-                      'file_pattern': ref_model_file_pattern,
-                      'unit_cvt': ref_model_unit_cvt
-                      }
+        ref_obs_df_all = kwargs.get("_ref_obs_df_all")
+        if ref_obs_df_all is None:
+            kwargs_ref = {
+                **kwargs,
+                'model': ref_model,
+                'model_dir': ref_model_dir,
+                'model_var': ref_model_var,
+                'file_pattern': ref_model_file_pattern,
+                'unit_cvt': ref_model_unit_cvt,
+                'model_dims': kwargs.get('ref_model_dims'),
+                'members': None,
+            }
 
-        #ref_obs_df = multi_year_forecast_obs_pairs(**kwargs_ref)
-
-        if parallel:
-            ref_obs_df_all = parallel_forecast_obs_pairs(**kwargs)
-        else:
-            ref_obs_df_all = multi_year_forecast_obs_pairs(**kwargs)
+            if parallel:
+                ref_obs_df_all = parallel_forecast_obs_pairs(**kwargs_ref)
+            else:
+                ref_obs_df_all = multi_year_forecast_obs_pairs(**kwargs_ref)
         ref_obs_df = extract_pd_bins(ref_obs_df_all, day_bins)
 
         if BS:

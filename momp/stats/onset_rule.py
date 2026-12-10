@@ -217,6 +217,7 @@ class OnsetRule(ABC):
 
     name: ClassVar[str]
     doc: ClassVar[str] = ""
+    uses_threshold: ClassVar[str] = "optional"
 
     # -- required -----------------------------------------------------------
     @property
@@ -290,7 +291,12 @@ class OnsetRule(ABC):
             }
             entry.update(f.metadata)
             out.append(entry)
-        return {"name": cls.name, "doc": cls.doc, "params": out}
+        return {
+            "name": cls.name,
+            "doc": cls.doc,
+            "uses_threshold": cls.uses_threshold,
+            "params": out,
+        }
 
     def describe(self) -> dict[str, Any]:
         d = self.schema()
@@ -368,6 +374,7 @@ class LegacyRule(OnsetRule):
     """ROMP's original criterion (ICPAC-style)."""
 
     name: ClassVar[str] = "legacy"
+    uses_threshold: ClassVar[str] = "required"
     doc: ClassVar[str] = (
         "Every day of a wet_spell-day window is >= wet_init mm and the window total "
         "exceeds the threshold; optionally rejected if a dry_spell-day run of days "
@@ -411,6 +418,7 @@ class TwoStageAccumulation(OnsetRule):
     """Two consecutive accumulation windows (e.g. NiMet: 10 mm/10 d then 20 mm/20 d)."""
 
     name: ClassVar[str] = "two_stage"
+    uses_threshold: ClassVar[str] = "ignored"
     doc: ClassVar[str] = (
         "At least stage1_mm over the first stage1_days, and at least stage2_mm over the "
         "following stage2_days. Ignores the per-cell threshold file."
@@ -439,6 +447,7 @@ class MoronRobertson(OnsetRule):
     """Modified Moron–Robertson (MOK-style) definition."""
 
     name: ClassVar[str] = "moron_robertson"
+    uses_threshold: ClassVar[str] = "optional"
     doc: ClassVar[str] = (
         "First day > wet_day_mm and the wet_days-day total exceeds the threshold, not "
         "followed within follow_days (from the candidate day) by any dry_window-day "

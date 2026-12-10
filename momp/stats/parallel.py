@@ -89,7 +89,7 @@ def parallel_climatological_forecast_obs_pairs(clim_onset, **kwargs):
 
 
 
-def parallel_forecast_obs_pairs(**kwargs):
+def parallel_forecast_obs_pairs(*, return_consensus=False, **kwargs):
     """ 
     parallel version of multi_year_forecast...
     """
@@ -107,8 +107,9 @@ def parallel_forecast_obs_pairs(**kwargs):
     print(f"Running on {n_workers} cores for {task_count} years...i\n\n\n")
 
     year_chunks = np.array_split(all_years, n_workers)
+    worker_kwargs = {**kwargs, "return_consensus": return_consensus}
     
-    tasks = [(chunk, kwargs) for chunk in year_chunks]
+    tasks = [(chunk, worker_kwargs) for chunk in year_chunks]
     
     print(f"Executing on {n_workers} cores...")
 
@@ -116,7 +117,17 @@ def parallel_forecast_obs_pairs(**kwargs):
     #with ThreadPoolExecutor(max_workers=n_workers) as executor:
         func_wrapper_forecast = partial(func_wrapper, target_func='forecast')
         list_of_results = list(executor.map(func_wrapper_forecast, tasks))
-    
+
+    if return_consensus:
+        dfs = []
+        consensus_onset_by_year = {}
+        obs_onset_by_year = {}
+        for df_part, consensus_part, obs_part in list_of_results:
+            dfs.append(df_part)
+            consensus_onset_by_year.update(consensus_part)
+            obs_onset_by_year.update(obs_part)
+        combined_forecast_obs = pd.concat(dfs, ignore_index=True)
+        return combined_forecast_obs, consensus_onset_by_year, obs_onset_by_year
 
     combined_forecast_obs = pd.concat(list_of_results, ignore_index=True)
     

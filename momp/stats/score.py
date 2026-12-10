@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import warnings
 from scipy import stats
+from momp.io.dict import extract_pd_bins
 from momp.stats.bins import extract_day_range
 
 
@@ -456,18 +457,24 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
     print("="*60)
     
     # Fair Brier Skill Score (1-15 day overall)
-    if brier_climatology == 0:
-        fair_bss_bin = float("nan")
+    clim_bs_val = brier_climatology['fair_brier_score']
+    if clim_bs_val == 0:
+        fair_bss_overall = float("nan")
         warnings.warn("\n brier_climatology is zero → fair BSS set to NaN \n")
     else:
-        fair_bss_overall = 1 - (brier_forecast['fair_brier_score'] / brier_climatology['fair_brier_score'])
+        fair_bss_overall = 1 - (brier_forecast['fair_brier_score'] / clim_bs_val)
 
     skill_scores['fair_brier_skill_score'] = fair_bss_overall
     
     print(f"Fair Brier Skill Score (1-15 day): {fair_bss_overall:.4f}")
     
     # Fair RPS Skill Score (1-15 day overall)
-    fair_rpss_overall = 1 - (rps_forecast['fair_rps'] / rps_climatology['fair_rps'])
+    clim_rps_val = rps_climatology['fair_rps']
+    if clim_rps_val == 0:
+        fair_rpss_overall = float("nan")
+        warnings.warn("\n rps_climatology is zero → fair RPSS set to NaN \n")
+    else:
+        fair_rpss_overall = 1 - (rps_forecast['fair_rps'] / clim_rps_val)
     skill_scores['fair_rps_skill_score'] = fair_rpss_overall
     
     print(f"Fair RPS Skill Score (1-15 day): {fair_rpss_overall:.4f}")
@@ -518,7 +525,10 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
             forecast_fair_brier_bin = brier_forecast['bin_fair_brier_scores'][bin_label]
             clim_fair_brier_bin = brier_climatology['bin_fair_brier_scores'][bin_label]
             
-            fair_bss_bin = 1 - (forecast_fair_brier_bin / clim_fair_brier_bin)
+            if clim_fair_brier_bin == 0:
+                fair_bss_bin = np.nan
+            else:
+                fair_bss_bin = 1 - (forecast_fair_brier_bin / clim_fair_brier_bin)
             bin_fair_bss[bin_label] = fair_bss_bin
             
             print(f"  {bin_label}: Fair BSS = {fair_bss_bin:.4f}")
@@ -596,5 +606,78 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
             print(f"  {bin_name}: Missing data")
     
     return skill_scores
+
+
+def compute_reliability_table(
+    combined_forecast_obs,
+    *,
+    day_bins=None,
+    extract_bins=True,
+    n_bins=10,
+) -> pd.DataFrame:
+    """Compute reliability calibration bin statistics from forecast-observation pairs.
+
+    Bin 0 is closed ``[edge_0, edge_1]``; bins ``1..n_bins-1`` are half-open
+    ``(edge_i, edge_{i+1}]`` over ``np.linspace(0.0, 1.0, n_bins + 1)``.
+    """
+    if n_bins < 1:
+        raise ValueError(f"n_bins must be >= 1, got {n_bins}")
+
+    df = combined_forecast_obs
+    if extract_bins and day_bins is not None and not df.empty:
+        df = extract_pd_bins(df, day_bins)
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    if len(df) > 0:
+        probs = df["predicted_prob"].to_numpy(dtype=float)
+        obs = df["observed_onset"].to_numpy(dtype=float)
+        valid = np.isfinite(probs) & np.isfinite(obs)
+        probs = probs[valid]
+        obs = obs[valid]
+    else:
+        probs = np.empty(0, dtype=float)
+        obs = np.empty(0, dtype=float)
+    total_forecasts = len(probs)
+
+    rows = []
+    for i in range(n_bins):
+        lower = float(bin_edges[i])
+        upper = float(bin_edges[i + 1])
+        bin_range = f"{lower:.1f}-{upper:.1f}"
+
+        if total_forecasts > 0:
+            if i == 0:
+                in_bin = (probs >= lower) & (probs <= upper)
+            else:
+                in_bin = (probs > lower) & (probs <= upper)
+            n_forecasts = int(np.sum(in_bin))
+        else:
+            in_bin = None
+            n_forecasts = 0
+
+        if n_forecasts > 0:
+            mean_prob = float(np.mean(probs[in_bin]))
+            obs_freq = float(np.mean(obs[in_bin]))
+            frequency = float(n_forecasts / total_forecasts)
+            variance_term = max(0.0, obs_freq * (1.0 - obs_freq))
+            error_bar = float(np.sqrt(variance_term / n_forecasts))
+        else:
+            mean_prob = np.nan
+            obs_freq = np.nan
+            frequency = 0.0
+            error_bar = np.nan
+
+        rows.append({
+            "Bin_Range": bin_range,
+            "Bin_Lower": lower,
+            "Bin_Upper": upper,
+            "N_Forecasts": n_forecasts,
+            "Mean_Forecast_Prob": mean_prob,
+            "Observed_Frequency": obs_freq,
+            "Frequency": frequency,
+            "Error_Bar": error_bar,
+        })
+
+    return pd.DataFrame(rows)
 
 

@@ -105,7 +105,7 @@ def synthetic_score_inputs():
     }
 
 
-def test_skill_score_in_bins_reuses_full_bin_score_cache(monkeypatch):
+def test_skill_score_in_bins_reuses_full_bin_score_cache(monkeypatch, tmp_path):
     cfg = SimpleNamespace(
         probabilistic=True,
         layout=["model", "verification_window"],
@@ -153,6 +153,7 @@ def test_skill_score_in_bins_reuses_full_bin_score_cache(monkeypatch):
         RPS=True,
         AUC=True,
         skill_score=True,
+        dir_out=str(tmp_path),
         save_csv_score=True,
         plot_heatmap_bss_auc=False,
         plot_reliability=False,

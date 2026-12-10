@@ -207,7 +207,7 @@ def compute_climatology_as_forecast(climatological_onset_doy, year, init_dates, 
                 valid_inits += 1
                 
                 # Get climatological onset day of year for this grid point
-                clim_onset_doy = climatological_onset_doy.isel(lat=i, lon=j).values
+                clim_onset_doy = float(climatological_onset_doy.isel(lat=i, lon=j).item())
                 
                 # Skip if no climatological onset available
                 # Bug fix from original code which directly skip/continue if no clim onset
@@ -218,9 +218,9 @@ def compute_climatology_as_forecast(climatological_onset_doy, year, init_dates, 
                         'lat': lat,
                         'lon': lon,
                         'onset_day': onset_day,  # None if no onset forecasted
-                        'onset_date': onset_date.strftime('%Y-%m-%d') if onset_date is not None else None,
+                        'onset_date': None,
                         'climatological_onset_doy': clim_onset_doy,
-                        'climatological_onset_date': clim_onset_date.strftime('%Y-%m-%d'),
+                        'climatological_onset_date': None,
                         'obs_onset_date': obs_onset_dt.strftime('%Y-%m-%d')  # Store observed onset for reference
                     }
                     results_list.append(result)
@@ -412,6 +412,12 @@ def compute_climatological_onset_dataset(*, obs_dir, obs_file_pattern, obs_var, 
     #    print(f"  {year}: {year_onsets}/{rainfall_ds[0].size} ({year_onsets/rainfall_ds[0].size:.1%})")
 
     return climatological_onset_da
+
+
+def climatological_onset_doy_from_dataset(clim_onset: xr.DataArray) -> xr.DataArray:
+    """Derive rounded mean climatological onset day-of-year from a 3D onset-date DataArray."""
+    onset_doy = clim_onset.dt.dayofyear.astype(float).where(~clim_onset.isnull())
+    return np.round(onset_doy.mean(dim="year"))
 
 
 
