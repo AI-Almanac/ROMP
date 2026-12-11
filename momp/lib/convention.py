@@ -38,7 +38,7 @@ class Case:
     onset_rule_params: Optional[dict[str, Any]] = field(default=None)
 
     probabilistic: bool = field(default=False)
-    members: Optional[tuple[int, ...]] = field(default=None)
+    members: Optional[Union[int, tuple[int, ...]]] = field(default=None)
 
     onset_percentage_threshold: float = field(default=0.5)
     
@@ -103,6 +103,7 @@ class Setting:
     BS: bool = field(default=False)
     RPS: bool = field(default=False)
     AUC: bool = field(default=False)
+    Reliability: bool = field(default=True)
 
     skill_score: bool = field(default=False)
 
@@ -112,11 +113,23 @@ class Setting:
     shpfile_dir: Optional[str] = field(default=None)
     nc_mask: Optional[str] = field(default=None)
 
+    # A region with no built-in definition (AI Almanac's custom ones): its bounds, which
+    # domain() reads. Fields, so they reach it: settings that aren't fields are dropped.
+    lat_min: Optional[float] = field(default=None)
+    lat_max: Optional[float] = field(default=None)
+    lon_min: Optional[float] = field(default=None)
+    lon_max: Optional[float] = field(default=None)
+    # Masks region_select applies (its own defaults: a config that leaves them out, as built-in
+    # regions' may, keeps today's behaviour; AI Almanac's custom regions set both False).
+    land_only: bool = field(default=True)
+    shp_only: bool = field(default=True)
+
     obs_file_pattern: str = field(default="{}.nc")
     ref_model_file_pattern: Optional[str] = field(default="{}.nc")
     
     obs_unit_cvt: Optional[float] = field(default=None)
     ref_model_unit_cvt: Optional[float] = field(default=None)
+    ref_model_dims: Optional[dict[str, str]] = field(default=None)
 
     #dir_in: str = field(default="data")
     dir_out: str = field(default="../output")

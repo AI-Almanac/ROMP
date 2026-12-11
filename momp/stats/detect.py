@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from momp.lib.control import select_member_labels
 from momp.stats.onset_rule import OnsetRule, first_onset_index, resolve_rule
 from momp.utils.practical import restore_args
 
@@ -113,23 +114,9 @@ def detect_observed_onset(
 # --------------------------------------------------------------------------- #
 # Shared forecast machinery
 # --------------------------------------------------------------------------- #
-def _forecast_onset_days(p_model, thresh_slice, rule, *, max_forecast_day, mok):
-    """Rule-based onset day per forecast (all non-step dims kept).
-
-    Candidate days are ``1..max_forecast_day``; with ``mok`` only forecast dates
-    on/after the MOK date count. Returns a float DataArray (NaN = no onset).
-    """
-    max_steps_needed = max_forecast_day + rule.lookahead
-    full_steps = p_model.sizes["step"]
-    if full_steps < max_steps_needed:
-        raise ValueError(
-            f"Not enough forecast time steps: model steps {full_steps} < min steps required "
-            f"{max_steps_needed} (max_forecast_day={max_forecast_day} + rule lookahead={rule.lookahead}); "
-            f"reduce max_forecast_day or use a rule with a shorter lookahead"
-        )
-
-    rain = p_model.sel(step=slice(1, max_steps_needed))
-    mask = rule(rain, thresh_slice, dim="step")
+def _forecast_onset_days_block(rain_block, thresh_slice, rule, *, max_forecast_day, mok):
+    """Evaluate onset day on one slice of forecasts."""
+    mask = rule(rain_block, thresh_slice, dim="step")
     mask = mask.where(mask.step <= max_forecast_day, False)
 
     if mok:
@@ -147,6 +134,42 @@ def _forecast_onset_days(p_model, thresh_slice, rule, *, max_forecast_day, mok):
     steps = mask.step.values.astype(float)
     days = np.where(idx.values >= 0, steps[np.clip(idx.values, 0, None)], np.nan)
     return xr.DataArray(days, dims=idx.dims, coords=idx.coords, name="onset_day")
+
+
+def _forecast_onset_days(p_model, thresh_slice, rule, *, max_forecast_day, mok, chunk_size=8):
+    """Rule-based onset day per forecast (all non-step dims kept).
+
+    Candidate days are ``1..max_forecast_day``; with ``mok`` only forecast dates
+    on/after the MOK date count. Returns a float DataArray (NaN = no onset).
+
+    When ``member`` is present and ``init_time`` exceeds ``chunk_size``, evaluates
+    in ``init_time`` blocks to bound peak intermediate memory for any ``OnsetRule``.
+    """
+    max_steps_needed = max_forecast_day + rule.lookahead
+    full_steps = p_model.sizes["step"]
+    if full_steps < max_steps_needed:
+        raise ValueError(
+            f"Not enough forecast time steps: model steps {full_steps} < min steps required "
+            f"{max_steps_needed} (max_forecast_day={max_forecast_day} + rule lookahead={rule.lookahead}); "
+            f"reduce max_forecast_day or use a rule with a shorter lookahead"
+        )
+
+    rain = p_model.sel(step=slice(1, max_steps_needed))
+    n_init = rain.sizes.get("init_time", 0)
+    if chunk_size and "member" in rain.dims and n_init > chunk_size:
+        blocks = [
+            _forecast_onset_days_block(
+                rain.isel(init_time=slice(start, start + chunk_size)),
+                thresh_slice,
+                rule,
+                max_forecast_day=max_forecast_day,
+                mok=mok,
+            )
+            for start in range(0, n_init, chunk_size)
+        ]
+        return xr.concat(blocks, dim="init_time").transpose(*blocks[0].dims)
+
+    return _forecast_onset_days_block(rain, thresh_slice, rule, max_forecast_day=max_forecast_day, mok=mok)
 
 
 def _valid_cases(onset_da, init_time_coord):
@@ -256,13 +279,7 @@ def compute_onset_for_all_members_vectorized(
     _require_dims(p_model, ("init_time", "member", "step", "lat", "lon"), "compute_onset_for_all_members")
     rule = _rule(onset_rule, onset_rule_params, kwargs)
 
-    if not members:
-        members = tuple(p_model.member.values.tolist())
-    else:
-        members = tuple(members)
-        missing = set(members) - set(p_model.member.values.tolist())
-        if missing:
-            raise ValueError(f"members {sorted(missing)} not present in p_model.member")
+    members = select_member_labels(p_model.member.values.tolist(), members)
 
     p_model = p_model.sel(member=list(members)).transpose("init_time", "member", "lat", "lon", "step")
 

@@ -13,7 +13,7 @@ from momp.lib.loader import get_cfg, get_setting
 from momp.graphics.maps import plot_spatial_metrics
 from momp.graphics.onset_map import plot_spatial_climatology_onset
 from momp.graphics.panel_portrait_error import panel_portrait_mae_far_mr
-from momp.io.output import save_metrics_to_netcdf
+from momp.io.output import save_metrics_to_netcdf, save_run_metadata
 #from momp.io.output import file_path
 from momp.io.output import set_nested
 from momp.utils.printing import tuple_to_str_range
@@ -23,12 +23,89 @@ from momp.io.input import load_thresh_file, get_initialization_dates
 from momp.io.input import get_forecast_probabilistic_twice_weekly, get_forecast_deterministic_twice_weekly
 from momp.io.input import load_imd_rainfall
 from momp.stats.detect import detect_observed_onset, compute_onset_for_deterministic_model, compute_onset_for_all_members
-from momp.stats.climatology import compute_climatological_onset, compute_climatology_as_forecast
+from momp.stats.climatology import (
+    climatological_onset_doy_from_dataset,
+    compute_climatological_onset,
+    compute_climatology_as_forecast,
+)
 from momp.utils.practical import restore_args
 from momp.utils.printing import tuple_to_str_range
 
 from momp.stats.benchmark import ens_compute_metrics_multiple_years
 from momp.stats.parallel import parallel_metrics_multiple_years
+
+
+SPATIAL_METRICS_DESC = {
+    'title': 'Monsoon Onset MAE, FAR, MR Analysis',
+    'description': """Spatial maps of Mean Absolute Error, False Alarm Rate, and Miss Rate 
+                    for monsoon onset predictions""",
+}
+
+
+def compute_spatial_metrics_from_onset_dfs(
+    onset_df_by_year,
+    onset_da_by_year,
+    *,
+    tolerance_days,
+    verification_window,
+):
+    """Compute spatial FAR, MR, and MAE maps from per-year onset DataFrames and observation DataArrays."""
+    metrics_df_dict = {}
+    for year, onset_df in onset_df_by_year.items():
+        metrics_df, _ = compute_onset_metrics_with_windows(
+            onset_df,
+            tolerance_days=tolerance_days,
+            verification_window=verification_window,
+        )
+        metrics_df_dict[year] = metrics_df
+    return create_spatial_far_mr_mae(metrics_df_dict, onset_da_by_year)
+
+
+def compute_climatology_forecast_by_year(
+    climatological_onset_doy,
+    obs_onset_by_year,
+    *,
+    max_forecast_day,
+    mok,
+    date_filter_year,
+    init_days,
+    start_date,
+    end_date,
+):
+    """Build climatology-as-forecast DataFrames per year using already-detected observed onsets."""
+    clim_forecast_by_year = {}
+    for year, obs_da in obs_onset_by_year.items():
+        init_dates = get_initialization_dates(
+            year,
+            date_filter_year=date_filter_year,
+            init_days=init_days,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        clim_forecast_by_year[year] = compute_climatology_as_forecast(
+            climatological_onset_doy,
+            year,
+            init_dates,
+            obs_da,
+            max_forecast_day=max_forecast_day,
+            mok=mok,
+        )
+    return clim_forecast_by_year
+
+
+def save_spatial_metrics_netcdf(spatial_metrics, case_cfg):
+    """Persist spatial FAR/MR/MAE metrics to NetCDF with standard descriptive metadata."""
+    save_metrics_to_netcdf(spatial_metrics, case_cfg, desc_dict=SPATIAL_METRICS_DESC)
+
+
+def save_climatology_onset_netcdf(climatological_onset_doy, *, years_clim, dir_out):
+    """Persist climatological onset DOY DataArray to NetCDF."""
+    os.makedirs(dir_out, exist_ok=True)
+    fout = os.path.join(dir_out, f"climatology_onset_doy_{tuple_to_str_range(years_clim)}.nc")
+    out_da = climatological_onset_doy.copy()
+    out_da.attrs["years"] = years_clim
+    out_da.to_netcdf(fout)
+    return fout
 
 
 
@@ -164,6 +241,7 @@ def ens_spatial_far_mr_mae_map(cfg=None, setting=None):
         return
 
     results = {}
+    written_metadata_models = set()
 
     layout_pool = iter_list(vars(cfg))
 
@@ -192,14 +270,10 @@ def ens_spatial_far_mr_mae_map(cfg=None, setting=None):
 
         # Save spatial metrics to NetCDF
         if case_cfg["save_nc_spatial_far_mr_mae"]:
-        
-            desc_dict = {
-                    'title': 'Monsoon Onset MAE, FAR, MR Analysis',
-                    'description': """Spatial maps of Mean Absolute Error, False Alarm Rate, and Miss Rate 
-                    for monsoon onset predictions""",
-            }
-
-            save_metrics_to_netcdf(spatial_metrics, case_cfg, desc_dict=desc_dict)
+            save_spatial_metrics_netcdf(spatial_metrics, case_cfg)
+            if case.model not in written_metadata_models:
+                save_run_metadata(case_cfg, dir_out=case_cfg["dir_out"])
+                written_metadata_models.add(case.model)
 
 
         # make spatial metrics plot
@@ -227,7 +301,9 @@ def ens_spatial_far_mr_mae_map(cfg=None, setting=None):
         case_ref = {'model_dir': case_cfg['ref_model_dir'],
                     'model_var': case_cfg['ref_model_var'],
                     'file_pattern': case_cfg['ref_model_file_pattern'],
-                    'unit_cvt': case_cfg['ref_model_unit_cvt']
+                    'unit_cvt': case_cfg['ref_model_unit_cvt'],
+                    'model_dims': case_cfg.get('ref_model_dims'),
+                    'members': None,
                     }
 
         case.update(case_ref)
@@ -255,12 +331,7 @@ def ens_spatial_far_mr_mae_map(cfg=None, setting=None):
 
         # Save spatial metrics to NetCDF
         if case_cfg["save_nc_spatial_far_mr_mae"]:
-            desc_dict = {
-                    'title': 'Monsoon Onset MAE, FAR, MR Analysis',
-                    'description': """Spatial maps of Mean Absolute Error, False Alarm Rate, and Miss Rate 
-                    for monsoon onset predictions""",
-            }
-            save_metrics_to_netcdf(spatial_metrics, case_cfg_ref, desc_dict=desc_dict)
+            save_spatial_metrics_netcdf(spatial_metrics, case_cfg_ref)
 
 
         # make spatial metrics plot
@@ -270,11 +341,12 @@ def ens_spatial_far_mr_mae_map(cfg=None, setting=None):
 
     # save climatological onset to netcdf
     if case.model == 'climatology' and case_cfg['save_nc_climatology']:
-        fout = os.path.join(case_cfg_ref['dir_out'], "climatology_onset_doy_{}.nc")
-        fout = fout.format(tuple_to_str_range(case_cfg_ref['years_clim']))
         climatological_onset_doy = next(iter(onset_da_dict.values()))
-        climatological_onset_doy.attrs["years"] = case.years_clim
-        climatological_onset_doy.to_netcdf(fout)
+        save_climatology_onset_netcdf(
+            climatological_onset_doy,
+            years_clim=case.years_clim,
+            dir_out=case_cfg_ref['dir_out'],
+        )
 
     # spatial map of climatology onset day
     if case_cfg['plot_climatology_onset']:

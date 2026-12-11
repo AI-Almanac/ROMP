@@ -5,7 +5,7 @@ import pandas as pd
 import xarray as xr
 from momp.utils.standard import dim_fmt, dim_fmt_model, dim_fmt_model_ensemble
 from momp.utils.region import region_select
-#from momp.lib.control import restore_args
+from momp.lib.control import select_member_labels
 from momp.utils.practical import restore_args
 
 #def set_dir(folder):
@@ -53,10 +53,11 @@ def get_initialization_dates(year, *, date_filter_year, init_days, start_date, e
 
     filtered_dates = date_range[date_range.weekday.isin(init_days)]
 
-    # Convert to the requested year
-    filtered_dates_yr = pd.to_datetime(filtered_dates.strftime(f'{year}-%m-%d'))
+    # Convert to the requested year. A window that takes in 29 February of a leap date_filter_year
+    # (a whole-year one, say) has no such day in the other years: it's left out there.
+    filtered_dates_yr = pd.to_datetime(filtered_dates.strftime(f'{year}-%m-%d'), errors="coerce")
 
-    return filtered_dates_yr
+    return filtered_dates_yr.dropna()
 
 
 def load_imd_rainfall(year, *, obs_dir, obs_file_pattern, obs_var, obs_unit_cvt, region, 
@@ -225,10 +226,10 @@ def get_forecast_probabilistic_twice_weekly(year, *, model_dir, model_var, date_
     #print("\n\n\n members = ", members)
     #print(type(members))
     #print(list(members))
-    if members:
-        #ds = ds.isel(member = members)
-        #ds = ds.isel(member = list(members) )
-        ds = ds.sel(member = list(members) )
+    if members is not None:
+        selected = select_member_labels(ds.member.values.tolist(), members)
+        if len(selected) != ds.sizes["member"] or list(selected) != ds.member.values.tolist():
+            ds = ds.sel(member=list(selected))
 
     #print("\n\nYYYYY ds raw ", ds.tp[1,1,1,...].values)
     #print("\n\n\n ds = ", ds)

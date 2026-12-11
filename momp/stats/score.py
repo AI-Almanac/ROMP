@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import warnings
 from scipy import stats
+from momp.io.dict import extract_pd_bins
 from momp.stats.bins import extract_day_range
 
 
@@ -172,6 +173,26 @@ def calculate_auc(forecast_obs_df):
     return auc_results
 
 
+FORECAST_KEYS = ['init_time', 'lat', 'lon']
+
+
+def _rps_per_forecast(forecast_obs_df):
+    """RPS and fair RPS of each forecast, summed over its bins in bin_index order."""
+    ordered = forecast_obs_df.sort_values([*FORECAST_KEYS, 'bin_index'])
+    forecasts = ordered.groupby(FORECAST_KEYS, sort=False)
+    cum_p = forecasts['predicted_prob'].cumsum()
+    cum_y = forecasts['observed_onset'].cumsum()
+    total_members = forecasts['total_members'].transform('first')
+    rps = (cum_y - cum_p) ** 2
+    fair_rps = rps - cum_p * (1 - cum_p) / (total_members - 1)
+    return (
+        ordered[FORECAST_KEYS]
+        .assign(rps=rps, fair_rps=fair_rps)
+        .groupby(FORECAST_KEYS, sort=False)[['rps', 'fair_rps']]
+        .sum()
+    )
+
+
 # Function to calculate Ranked Probability Score (RPS) and Fair RPS for the model forecasts for (either 15 day or 30 day forecast)
 def calculate_rps(forecast_obs_df):
     """
@@ -208,56 +229,12 @@ def calculate_rps(forecast_obs_df):
             "'probabilistic' parameters are configured correctly."
         )
 
-    # Group by forecast (init_time, lat, lon) to get all bins for each forecast
-    forecast_groups = forecast_obs_df.groupby(['init_time', 'lat', 'lon'])
-    
-    rps_values = []
-    fair_rps_values = []
-    
-    for (init_time, lat, lon), group in forecast_groups:
-        # Sort by bin_index to ensure proper ordering
-        group_sorted = group.sort_values('bin_index')
-        
-        # Get predicted probabilities and observations for this forecast
-        p_ij = group_sorted['predicted_prob'].values
-        y_ij = group_sorted['observed_onset'].values
-        total_members = group_sorted['total_members'].iloc[0]  # Same for all bins in forecast
-        
-        m = len(p_ij)  # Number of bins
-        
-        # Calculate RPS for this forecast
-        rps_forecast = 0
-        fair_rps_forecast = 0
-        
-        for k in range(1, m + 1):  # k from 1 to m
-            # Cumulative sum up to bin k
-            cum_p = np.sum(p_ij[:k])
-            cum_y = np.sum(y_ij[:k])
-            
-            # RPS component
-            diff_cum = cum_y - cum_p
-            rps_component = diff_cum**2
-            rps_forecast += rps_component
-            
-            # Fair RPS correction term
-            fair_correction = (cum_p * (1 - cum_p)) / (total_members - 1)
-            fair_rps_component = rps_component - fair_correction
-            fair_rps_forecast += fair_rps_component
-        
-        rps_values.append(rps_forecast)
-        fair_rps_values.append(fair_rps_forecast)
-    
-    # Calculate overall RPS (average over all forecasts)
-    rps = np.mean(rps_values)
-    fair_rps = np.mean(fair_rps_values)
-    
+    per_forecast = _rps_per_forecast(forecast_obs_df)
 
-    
     rps_results = {
-        'rps': rps,
-        'fair_rps': fair_rps,
-        'n_forecasts': len(forecast_groups),
-
+        'rps': per_forecast['rps'].mean(),
+        'fair_rps': per_forecast['fair_rps'].mean(),
+        'n_forecasts': len(per_forecast),
     }
 
     print(f"RPS: {rps_results['rps']:.4f}")
@@ -480,18 +457,24 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
     print("="*60)
     
     # Fair Brier Skill Score (1-15 day overall)
-    if brier_climatology == 0:
-        fair_bss_bin = float("nan")
+    clim_bs_val = brier_climatology['fair_brier_score']
+    if clim_bs_val == 0:
+        fair_bss_overall = float("nan")
         warnings.warn("\n brier_climatology is zero → fair BSS set to NaN \n")
     else:
-        fair_bss_overall = 1 - (brier_forecast['fair_brier_score'] / brier_climatology['fair_brier_score'])
+        fair_bss_overall = 1 - (brier_forecast['fair_brier_score'] / clim_bs_val)
 
     skill_scores['fair_brier_skill_score'] = fair_bss_overall
     
     print(f"Fair Brier Skill Score (1-15 day): {fair_bss_overall:.4f}")
     
     # Fair RPS Skill Score (1-15 day overall)
-    fair_rpss_overall = 1 - (rps_forecast['fair_rps'] / rps_climatology['fair_rps'])
+    clim_rps_val = rps_climatology['fair_rps']
+    if clim_rps_val == 0:
+        fair_rpss_overall = float("nan")
+        warnings.warn("\n rps_climatology is zero → fair RPSS set to NaN \n")
+    else:
+        fair_rpss_overall = 1 - (rps_forecast['fair_rps'] / clim_rps_val)
     skill_scores['fair_rps_skill_score'] = fair_rpss_overall
     
     print(f"Fair RPS Skill Score (1-15 day): {fair_rpss_overall:.4f}")
@@ -542,7 +525,10 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
             forecast_fair_brier_bin = brier_forecast['bin_fair_brier_scores'][bin_label]
             clim_fair_brier_bin = brier_climatology['bin_fair_brier_scores'][bin_label]
             
-            fair_bss_bin = 1 - (forecast_fair_brier_bin / clim_fair_brier_bin)
+            if clim_fair_brier_bin == 0:
+                fair_bss_bin = np.nan
+            else:
+                fair_bss_bin = 1 - (forecast_fair_brier_bin / clim_fair_brier_bin)
             bin_fair_bss[bin_label] = fair_bss_bin
             
             print(f"  {bin_label}: Fair BSS = {fair_bss_bin:.4f}")
@@ -620,5 +606,78 @@ def calculate_skill_scores(brier_forecast, rps_forecast,
             print(f"  {bin_name}: Missing data")
     
     return skill_scores
+
+
+def compute_reliability_table(
+    combined_forecast_obs,
+    *,
+    day_bins=None,
+    extract_bins=True,
+    n_bins=10,
+) -> pd.DataFrame:
+    """Compute reliability calibration bin statistics from forecast-observation pairs.
+
+    Bin 0 is closed ``[edge_0, edge_1]``; bins ``1..n_bins-1`` are half-open
+    ``(edge_i, edge_{i+1}]`` over ``np.linspace(0.0, 1.0, n_bins + 1)``.
+    """
+    if n_bins < 1:
+        raise ValueError(f"n_bins must be >= 1, got {n_bins}")
+
+    df = combined_forecast_obs
+    if extract_bins and day_bins is not None and not df.empty:
+        df = extract_pd_bins(df, day_bins)
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    if len(df) > 0:
+        probs = df["predicted_prob"].to_numpy(dtype=float)
+        obs = df["observed_onset"].to_numpy(dtype=float)
+        valid = np.isfinite(probs) & np.isfinite(obs)
+        probs = probs[valid]
+        obs = obs[valid]
+    else:
+        probs = np.empty(0, dtype=float)
+        obs = np.empty(0, dtype=float)
+    total_forecasts = len(probs)
+
+    rows = []
+    for i in range(n_bins):
+        lower = float(bin_edges[i])
+        upper = float(bin_edges[i + 1])
+        bin_range = f"{lower:.1f}-{upper:.1f}"
+
+        if total_forecasts > 0:
+            if i == 0:
+                in_bin = (probs >= lower) & (probs <= upper)
+            else:
+                in_bin = (probs > lower) & (probs <= upper)
+            n_forecasts = int(np.sum(in_bin))
+        else:
+            in_bin = None
+            n_forecasts = 0
+
+        if n_forecasts > 0:
+            mean_prob = float(np.mean(probs[in_bin]))
+            obs_freq = float(np.mean(obs[in_bin]))
+            frequency = float(n_forecasts / total_forecasts)
+            variance_term = max(0.0, obs_freq * (1.0 - obs_freq))
+            error_bar = float(np.sqrt(variance_term / n_forecasts))
+        else:
+            mean_prob = np.nan
+            obs_freq = np.nan
+            frequency = 0.0
+            error_bar = np.nan
+
+        rows.append({
+            "Bin_Range": bin_range,
+            "Bin_Lower": lower,
+            "Bin_Upper": upper,
+            "N_Forecasts": n_forecasts,
+            "Mean_Forecast_Prob": mean_prob,
+            "Observed_Frequency": obs_freq,
+            "Frequency": frequency,
+            "Error_Bar": error_bar,
+        })
+
+    return pd.DataFrame(rows)
 
 

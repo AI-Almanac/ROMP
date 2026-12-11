@@ -1,5 +1,6 @@
-#from pathlib import Path
+import json
 import os
+from importlib.metadata import version
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -7,74 +8,118 @@ import pickle
 from momp.stats.bins import get_target_bins
 from momp.utils.printing import tuple_to_str
 from momp.stats.onset_rule import resolve_rule
-#from momp.utils.printing import tuple_to_str
 
 #def file_path(directory, filename):
 #    """Join directory and filename into a full path."""
 #    return Path(directory) / filename
 
 
-#def save_score_results(score_results, *, model, max_forecast_day, dir_out, **kwargs):
-def save_score_results(score_results, *, model, verification_window, dir_out, **kwargs):
-    """Save overall and binned skill scores to CSV files"""
-            
-    # Save overall scores
-    overall_scores = {
-        'Metric': ['Fair_Brier_Score', 'Fair_Brier_Skill_Score', 'Fair_RPS', 'Fair_RPS_Skill_Score', 'AUC', 'AUC_ref'],
-        'Score': [
-            score_results['BS']['fair_brier_score'],
-            score_results['skill_results']['fair_brier_skill_score'],
-            score_results['RPS']['fair_rps'],
-            score_results['skill_results']['fair_rps_skill_score'],
-            score_results['AUC']['auc'],
-            score_results['AUC_ref']['auc'],
-        ]
+def format_score_results(score_results):
+    """Build overall and binned skill score dicts without writing files."""
+    bs = score_results.get('BS') or {}
+    bs_ref = score_results.get('BS_ref') or {}
+    rps = score_results.get('RPS') or {}
+    rps_ref = score_results.get('RPS_ref') or {}
+    auc = score_results.get('AUC') or {}
+    auc_ref = score_results.get('AUC_ref') or {}
+    skill = score_results.get('skill_results') or {}
+
+    overall_scores_nested = {
+        'Fair_Brier_Score': bs.get('fair_brier_score', np.nan),
+        'Fair_Brier_Skill_Score': skill.get('fair_brier_skill_score', np.nan),
+        'Fair_RPS': rps.get('fair_rps', np.nan),
+        'Fair_RPS_Skill_Score': skill.get('fair_rps_skill_score', np.nan),
+        'AUC': auc.get('auc', np.nan),
+        'AUC_ref': auc_ref.get('auc', np.nan),
+        'Fair_Brier_Score_Climatology': bs_ref.get('fair_brier_score', np.nan),
+        'Fair_RPS_Climatology': rps_ref.get('fair_rps', np.nan),
     }
 
-    overall_scores_nested = dict(zip(overall_scores['Metric'], overall_scores['Score']))
+    if bs and bs_ref:
+        target_bins = get_target_bins(bs, bs_ref)
+    elif bs:
+        target_bins = get_target_bins(bs, bs)
+    else:
+        target_bins = []
+    clean_bins = [b.replace("Days ", "") for b in target_bins]
 
-    #overall_df = pd.DataFrame(overall_scores)
-    # pd.DataFrame expects lists/arrays as values, or a list of dicts for rows, not a dict of scalars
-    # Wrap the dict in a list so pandas treats it as a single row, or make each value wrapped in a list []
+    bin_bss = skill.get('bin_fair_brier_skill_scores') or {}
+    bin_auc = auc.get('bin_auc_scores') or {}
+    bin_auc_ref = auc_ref.get('bin_auc_scores') or {}
+    bin_bs = bs.get('bin_fair_brier_scores') or {}
+    bin_bs_ref = bs_ref.get('bin_fair_brier_scores') or {}
 
-    # create dataframe and save as .csv
+    binned_data = {
+        'Bin': target_bins,
+        'clean_bins': clean_bins,
+        'Fair_Brier_Skill_Score': [bin_bss.get(bin_name, np.nan) for bin_name in target_bins],
+        'AUC': [bin_auc.get(bin_name, np.nan) for bin_name in target_bins],
+        'AUC_ref': [bin_auc_ref.get(bin_name, np.nan) for bin_name in target_bins],
+        'Fair_Brier_Score_Forecast': [bin_bs.get(bin_name, np.nan) for bin_name in target_bins],
+        'Fair_Brier_Score_Climatology': [bin_bs_ref.get(bin_name, np.nan) for bin_name in target_bins],
+    }
+
+    return binned_data, overall_scores_nested
+
+
+def save_score_results(score_results, *, model, verification_window, dir_out, **kwargs):
+    """Save overall and binned skill scores to CSV files."""
+    binned_data, overall_scores_nested = format_score_results(score_results)
+
+    os.makedirs(dir_out, exist_ok=True)
     overall_df = pd.DataFrame([overall_scores_nested])
 
     window_str = tuple_to_str(verification_window)
-    overall_filename = f'overall_skill_scores_{model}_{window_str}.csv'
-                        #f'overall_skill_scores_{model}_{max_forecast_day}day.csv'
-                        #{model}_{tuple_to_str(verification_window)}window_{max_forecast_day}day.csv'
-    overall_filename = os.path.join(dir_out, overall_filename)
+    overall_filename = os.path.join(dir_out, f'overall_skill_scores_{model}_{window_str}.csv')
     overall_df.to_csv(overall_filename, index=False)
     print(f"Saved overall scores to '{overall_filename}'")
     print(overall_df)
 
-    # Get target bins, remove bins with "Day Before" and "Day After"
-    target_bins = get_target_bins(score_results['BS'], score_results['BS_ref'])
-    clean_bins = [b.replace("Days ", "") for b in target_bins]
-
-    # Save binned scores
-    binned_data = {
-        'Bin': target_bins,
-        'clean_bins': clean_bins,
-        'Fair_Brier_Skill_Score': [score_results['skill_results']['bin_fair_brier_skill_scores'].get(bin_name, np.nan) for bin_name in target_bins],
-        'AUC': [score_results['AUC']['bin_auc_scores'].get(bin_name, np.nan) for bin_name in target_bins],
-        'AUC_ref': [score_results['AUC_ref']['bin_auc_scores'].get(bin_name, np.nan) for bin_name in target_bins],
-        'Fair_Brier_Score_Forecast': [score_results['BS']['bin_fair_brier_scores'].get(bin_name, np.nan) for bin_name in target_bins],
-        'Fair_Brier_Score_Climatology': [score_results['BS_ref']['bin_fair_brier_scores'].get(bin_name, np.nan) for bin_name in target_bins]
-    }
-
-    # create dataframe and save as .csv
     binned_df = pd.DataFrame(binned_data)
-
-    binned_filename = f'binned_skill_scores_{model}_{window_str}.csv'
-                        #f'binned_skill_scores_{model}_{max_forecast_day}day.csv'
-    binned_filename = os.path.join(dir_out, binned_filename)
+    binned_filename = os.path.join(dir_out, f'binned_skill_scores_{model}_{window_str}.csv')
     binned_df.to_csv(binned_filename, index=False)
     print(f"Saved binned scores to '{binned_filename}'")
     print(binned_df)
 
     return binned_data, overall_scores_nested
+
+
+def save_reliability_results(reliability_df, *, model, verification_window, dir_out, **kwargs):
+    """Save reliability calibration table to CSV."""
+    os.makedirs(dir_out, exist_ok=True)
+    window_str = tuple_to_str(verification_window)
+    reliability_filename = os.path.join(dir_out, f'reliability_{model}_{window_str}.csv')
+    reliability_df.to_csv(reliability_filename, index=False)
+    print(f"Saved reliability table to '{reliability_filename}'")
+    return reliability_filename
+
+
+def save_run_metadata(cfg_dict, *, dir_out, **kwargs):
+    """Write run provenance metadata JSON for a model evaluation."""
+    os.makedirs(dir_out, exist_ok=True)
+    model = cfg_dict["model"]
+    probabilistic = bool(cfg_dict.get("probabilistic", False))
+    rule = resolve_rule(
+        cfg_dict.get("onset_rule"),
+        cfg_dict.get("onset_rule_params"),
+        **{k: cfg_dict.get(k) for k in ("wet_init", "wet_spell", "dry_spell", "dry_extent")},
+    )
+    metadata = {
+        "model": model,
+        "probabilistic": probabilistic,
+        "onset_rule": rule.name,
+        "onset_rule_params": rule.params(),
+        "onset_rule_fingerprint": rule.fingerprint(),
+        "momp_version": version("momp"),
+        "onset_percentage_threshold": (
+            cfg_dict.get("onset_percentage_threshold") if probabilistic else None
+        ),
+    }
+    out_path = os.path.join(dir_out, f"run_metadata_{model}.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2, sort_keys=True, default=str)
+    print(f"Saved run metadata to '{out_path}'")
+    return out_path
 
 
 
@@ -109,8 +154,7 @@ def load_ref_score_results(ref_score_file, results_dict):
 
 
 def save_metrics_to_netcdf(spatial_metrics, attrs_dict, desc_dict=None, fname='spatial_metrics',
-                           allowed_attrs = ['model', 'years', 'tolerance_days', 'verification_window', 
-                                            'max_forecast_day', 'mok']):
+                           allowed_attrs=None):
     """
     Create an xarray Dataset from spatial_metrics, attach global attributes,
     and save to a NetCDF file.
@@ -124,9 +168,15 @@ def save_metrics_to_netcdf(spatial_metrics, attrs_dict, desc_dict=None, fname='s
     fout : str
         Output NetCDF file path
     """
+    if allowed_attrs is None:
+        allowed_attrs = ['model', 'years', 'tolerance_days', 'verification_window',
+                         'max_forecast_day', 'mok']
+        if attrs_dict.get('probabilistic'):
+            allowed_attrs.append('onset_percentage_threshold')
 
     ds = xr.Dataset(spatial_metrics)
 
+    os.makedirs(attrs_dict['dir_out'], exist_ok=True)
     fout = os.path.join(attrs_dict['dir_out'], "{}_{}.nc")
     fout = fout.format(fname, attrs_dict.get('case_name', 'missing_case_name'))
 
@@ -166,9 +216,6 @@ def save_metrics_to_netcdf(spatial_metrics, attrs_dict, desc_dict=None, fname='s
 
 def onset_rule_attrs(cfg):
     """Identify the onset definition that produced a result, so it can be checked downstream."""
-    import json
-    from importlib.metadata import version
-
     rule = resolve_rule(
         cfg.get("onset_rule"),
         cfg.get("onset_rule_params"),

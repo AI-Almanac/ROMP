@@ -4,6 +4,8 @@ from dataclasses import fields
 from typing import Union, Tuple, List, Optional
 from pathlib import Path
 
+import numpy as np
+
 from momp.lib.convention import Case, Setting
 from momp.utils.printing import combi_to_str
 #from momp.io.input import set_dir
@@ -84,32 +86,76 @@ def years_tuple_model(start_date: tuple[int,int,int], end_date: tuple[int,int,in
 
 
 def take_ensemble_members(
-    members: Optional[Union[tuple[int, ...], list[int], str]]
-) -> list[int]:
+    members: Optional[Union[int, tuple[int, ...], list[int], str]]
+) -> Optional[Union[int, tuple[int, ...]]]:
     """
-    Normalize members into a list of ints.
+    Normalize ensemble member selection.
 
     Accepts:
-    - list[int] or tuple[int, ...] → returned as a list
-    - string 'start-end' → expanded to list
-    - None → empty list
+    - None or 'All' -> None (select all available members)
+    - int (>= 2) or numeric string (e.g. '11') -> positive integer count (first N members)
+    - list[int] or tuple[int, ...] -> tuple of member labels
+    - string 'start-end' -> expanded tuple of ints
     """
-    # Case 0: None
-    if not members or members == 'All':
+    if members is None or members == "" or (isinstance(members, str) and members.strip().lower() == "all"):
         return None
 
-    # Case 1: list or tuple of ints
-    if isinstance(members, (list, tuple)):
-        return tuple(members)  # normalize to list
+    if isinstance(members, bool):
+        raise TypeError("members cannot be a bool")
 
-    # Case 2: string range "1-5"
-    if isinstance(members, str) and "-" in members:
-        start, end = map(int, members.split("-", 1))
-        return tuple(range(start, end + 1))
+    if isinstance(members, (int, np.integer)):
+        count = int(members)
+        if count < 2:
+            raise ValueError(f"members count must be >= 2, got {count}")
+        return count
+
+    if isinstance(members, (list, tuple)):
+        if len(members) == 0:
+            return None
+        if len(set(members)) != len(members):
+            raise ValueError("members must not contain duplicates")
+        return tuple(members)
+
+    if isinstance(members, str):
+        s = members.strip()
+        if "-" in s and not s.startswith("-"):
+            start, end = map(int, s.split("-", 1))
+            if start > end:
+                raise ValueError(f"Invalid member range '{s}': start ({start}) > end ({end})")
+            return tuple(range(start, end + 1))
+        try:
+            count = int(s)
+        except ValueError as exc:
+            raise TypeError(
+                "members must be int (>= 2), list[int], tuple[int, ...], 'start-end' string, 'All', or None"
+            ) from exc
+        if count < 2:
+            raise ValueError(f"members count must be >= 2, got {count}")
+        return count
 
     raise TypeError(
-        "members must be list[int], tuple[int, ...], 'start-end' string, or None"
+        "members must be int (>= 2), list[int], tuple[int, ...], 'start-end' string, 'All', or None"
     )
+
+
+def select_member_labels(available_members, members) -> tuple:
+    """Resolve ``members`` (None/'All', int count, or explicit labels) against available member coords."""
+    available = list(available_members)
+    normalized = take_ensemble_members(members)
+    if normalized is None:
+        return tuple(available)
+    if isinstance(normalized, int):
+        if normalized < 2:
+            raise ValueError(f"members count must be >= 2, got {normalized}")
+        if normalized > len(available):
+            raise ValueError(
+                f"Requested {normalized} ensemble members, but dataset only has {len(available)}"
+            )
+        return tuple(available[:normalized])
+    missing = set(normalized) - set(available)
+    if missing:
+        raise ValueError(f"members {sorted(missing)} not present in p_model.member")
+    return tuple(normalized)
 
 
 #def restore_args(func, kwargs, bound_args):
@@ -218,14 +264,18 @@ def ref_model_case(case_orig, setting):
         case_ref = {'model_dir': setting.ref_model_dir,
                     'model_var': case.ref_model_var,
                     'file_pattern': setting.ref_model_file_pattern,
-                    'unit_cvt': setting.ref_model_unit_cvt
+                    'unit_cvt': setting.ref_model_unit_cvt,
+                    'model_dims': setting.ref_model_dims,
+                    'members': None,
                     }
     elif isinstance(setting, dict):
         case_cfg = setting
         case_ref = {'model_dir': case_cfg['ref_model_dir'],
                     'model_var': case_cfg['ref_model_var'],
                     'file_pattern': case_cfg['ref_model_file_pattern'],
-                    'unit_cvt': case_cfg['ref_model_unit_cvt']
+                    'unit_cvt': case_cfg['ref_model_unit_cvt'],
+                    'model_dims': case_cfg.get('ref_model_dims'),
+                    'members': None,
                     }
 
     case.update(case_ref)

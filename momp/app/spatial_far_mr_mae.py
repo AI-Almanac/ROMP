@@ -13,7 +13,7 @@ from momp.lib.loader import get_cfg, get_setting
 from momp.graphics.maps import plot_spatial_metrics
 from momp.graphics.onset_map import plot_spatial_climatology_onset
 from momp.graphics.panel_portrait_error import panel_portrait_mae_far_mr
-from momp.io.output import save_metrics_to_netcdf
+from momp.io.output import save_metrics_to_netcdf, save_run_metadata
 #from momp.io.output import file_path
 from momp.io.output import set_nested
 from momp.utils.printing import tuple_to_str_range
@@ -34,6 +34,7 @@ def spatial_far_mr_mae_map(cfg=None, setting=None):#, **kwargs):
         return
 
     results = {}
+    written_metadata_models = set()
 
     layout_pool = iter_list(vars(cfg))
 
@@ -77,6 +78,9 @@ def spatial_far_mr_mae_map(cfg=None, setting=None):#, **kwargs):
             }
 
             save_metrics_to_netcdf(spatial_metrics, case_cfg, desc_dict=desc_dict)
+            if case.model not in written_metadata_models:
+                save_run_metadata(case_cfg, dir_out=case_cfg["dir_out"])
+                written_metadata_models.add(case.model)
 
 
         # make spatial metrics plot
@@ -116,7 +120,8 @@ def spatial_far_mr_mae_map(cfg=None, setting=None):#, **kwargs):
         case_ref = {'model_dir': case_cfg['ref_model_dir'],
                     'model_var': case_cfg['ref_model_var'],
                     'file_pattern': case_cfg['ref_model_file_pattern'],
-                    'unit_cvt': case_cfg['ref_model_unit_cvt']
+                    'unit_cvt': case_cfg['ref_model_unit_cvt'],
+                    'model_dims': case_cfg.get('ref_model_dims'),
                     }
 
         case.update(case_ref)
