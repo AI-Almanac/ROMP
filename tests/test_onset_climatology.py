@@ -53,16 +53,17 @@ def test_mean_total_during_season():
     assert compute_threshold(spec, rain, (2001, 2003))[0, 0] == pytest.approx(5.0)
 
 
-@pytest.mark.parametrize("days, expected", [
-    ([1.2, 16, 0, 1, 16, 3, np.nan, 100, 100], 20.0),
-    ([20, 2.0**-49, 2.0**-103], np.nextafter(20., np.inf)),
+@pytest.mark.parametrize("days, quantile, expected", [
+    ([1.2, 16, 0, 1, 16, 3, np.nan, 100, 100], 1.0, 20.0),
+    ([1.2, 16, 0, 1, 16, 3, 0, 1, 16, 3], 0.75, 19.25),
+    ([20, 2.0**-49, 2.0**-103], 1.0, np.nextafter(20., np.inf)),
 ])
-def test_exact_quantile_rounds_each_complete_window_once(days, expected):
-    """Exclude gaps and retain even a small contribution that breaks a rounding tie."""
+def test_exact_quantile_uses_rounded_window_totals(days, quantile, expected):
+    """Interpolate from complete windows rounded once, including ties and their neighbours."""
     dates = pd.date_range("2001-01-01", periods=len(days))
     da = xr.DataArray(days, dims="time", coords={"time": dates})
     rain = ingest(da, day_boundary=START, units="mm", rain_resolution="exact")
-    spec = ThresholdSpec("quantile_total", days=3, quantile=1.0)
+    spec = ThresholdSpec("quantile_total", days=3, quantile=quantile)
     assert compute_threshold(spec, rain, (2001, 2001), max_missing_fraction=0.2) == expected
 
 

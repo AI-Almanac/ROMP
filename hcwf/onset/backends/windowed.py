@@ -145,6 +145,29 @@ def run(plan: P.Plan, amounts: dict[str, np.ndarray], starts: np.ndarray, jobs, 
     return Detection(day, status, None)
 
 
+def prefix_error(rain, prefixes):
+    """Bound rounding error in a difference of two prefixes of each series.
+
+    Parameters
+    ----------
+    rain : numpy.ndarray or cupy.ndarray
+        Daily millimetres with missing days zeroed.
+    prefixes : numpy.ndarray or cupy.ndarray
+        Cumulative rainfall with a leading zero.
+
+    Returns
+    -------
+    array_like
+        Absolute error bound in mm per series.
+    """
+    # Each addition loses at most eps * peak. Allow for subtraction and final rounding too.
+    peak = abs(prefixes).max(axis=1)
+    error = peak * (4 * (rain.shape[1] + 4) * np.finfo(float).eps)
+    # Integer prefixes below 2**53 are exact, even when a window equals the threshold.
+    error[(peak < 2**53) & (rain == rain.round()).all(axis=1)] = 0.0
+    return error
+
+
 def sum_mm(days):
     """Round the sum of the original daily millimetres once.
 

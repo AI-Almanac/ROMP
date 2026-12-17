@@ -250,13 +250,7 @@ class _Tables:
             dry = ~missing & windowed.compare(plan.dry.op, x, self.amounts[plan.dry.key][:, None])
         self.x_shape = x.shape
         self.px = _prefix(x, x.dtype)
-        self._error = None
-        if exact:
-            # Each rounded prefix loses at most eps * peak. Allow for subtraction and final rounding too.
-            peak = cp.abs(self.px).max(axis=1)
-            self._error = peak * (4 * (self.n_time + 4) * np.finfo(float).eps)
-            # All these prefixes are exact integers, so the difference is already rounded once.
-            self._error[(peak < 2**53) & (x == cp.rint(x)).all(axis=1)] = 0.0
+        self._error = windowed.prefix_error(x, self.px) if exact else None
         del x
         self.pm = _prefix(missing, cp.int32)
         self.pw = _prefix(wet, cp.int32)

@@ -109,44 +109,6 @@ if numba is not None:
         return flags
 
     @njit(cache=True)
-    def rolling_totals(row, width):
-        """Sum sliding windows without rounding the running state.
-
-        Parameters
-        ----------
-        row : numpy.ndarray
-            Daily rain, missing days zeroed.
-        width : int
-            Days in each window.
-
-        Returns
-        -------
-        numpy.ndarray
-            One total per complete window.
-        """
-        out = np.empty(len(row) - width + 1)
-        total = correction = 0.0
-        for i, day in enumerate(row):
-            for x in (-row[i - width] if i >= width else 0.0, day):
-                # FastTwoSum recovers exactly what the addition lost.
-                high = total + x
-                low = x - (high - total) if abs(total) >= abs(x) else total - (high - x)
-                total = high
-                updated = correction + low
-                if updated - correction != low or updated - low != correction:
-                    updated = np.nan
-                correction = updated
-            if i >= width - 1:
-                value = total + correction
-                if not np.isfinite(value):
-                    # The correction itself lost precision. Fall back to the original days.
-                    with numba.objmode(accurate="float64"):
-                        accurate = windowed.sum_mm(row[i + 1 - width:i + 1])
-                    value = accurate
-                out[i + 1 - width] = value
-        return out
-
-    @njit(inline="always")
     def _rain_total(px, rain, error, s, a, b, limit):
         """Refine prefix differences only where rounding could change a comparison.
 
@@ -179,10 +141,14 @@ if numba is not None:
         value = px[s, b] - px[s, a]
         if np.isfinite(value) and (error[s] == 0 or abs(value - limit) > error[s]):
             return value
-        return rolling_totals(rain[s, a:b], b - a)[0]
+        # Only ambiguous comparisons need to leave compiled code for math.fsum.
+        days = rain[s, a:b]
+        with numba.objmode(accurate="float64"):
+            accurate = windowed.sum_mm(days)
+        return accurate
 
     @njit(parallel=True, cache=True)
-    def _build_tables(tenths, missing, wet_op, wet_amount, use_pd, dry_op, dry_amount, px, pm, pw, pd, error=None):
+    def _build_tables(tenths, missing, wet_op, wet_amount, use_pd, dry_op, dry_amount, px, pm, pw, pd):
         """Fill the prefix tables of rain, missing days, wet days and optionally dry days, each with a leading zero.
 
         Runs in parallel over series. Without ``use_pd``, ``pd`` is never touched. Missing days contribute zero rain and
@@ -212,14 +178,11 @@ if numba is not None:
             Output: the prefix counts of wet days.
         pd : numpy.ndarray of int32, shape (series, time + 1)
             Output: the prefix counts of dry days, written only with ``use_pd``.
-        error : numpy.ndarray or None
-            Output error bound per row for float rain.
         """
         n_series, n_time = tenths.shape
         for s in prange(n_series):
             px[s, 0] = 0
             ax = px[s, 0]
-            peak, rounded = 0.0, False
             am = 0
             aw = 0
             ad = 0
@@ -230,12 +193,7 @@ if numba is not None:
             for t in range(n_time):
                 miss = missing[s, t]
                 x = 0 if miss else tenths[s, t]
-                previous = ax
                 ax += x
-                if error is not None:
-                    peak = max(peak, abs(ax))
-                    # Subtracting the larger addend recovers the smaller one iff the addition was exact.
-                    rounded |= ax - previous != x or ax - x != previous
                 if miss:
                     am += 1
                 else:
@@ -248,9 +206,6 @@ if numba is not None:
                 pw[s, t + 1] = aw
                 if use_pd:
                     pd[s, t + 1] = ad
-            if error is not None:
-                # Each addition lost at most eps * peak. Allow for subtracting and rounding the result too.
-                error[s] = peak * (4 * (n_time + 4) * np.finfo(np.float64).eps) if rounded else 0.0
 
     @njit(inline="always")
     def _dry_count(pm, pw, pd, use_pd, s, u, length):
@@ -1335,10 +1290,10 @@ def detect(plan: P.Plan, tenths: np.ndarray, missing: np.ndarray, amounts: dict[
     pw = np.empty((n_series, n_time + 1), dtype=np.int32)
     use_pd, dry_op, dry_amount = _dry_args(plan, stack, index)
     pd = np.empty((n_series, n_time + 1), dtype=np.int32) if use_pd else pw
-    error = np.empty(n_series) if exact else None
-    _build_tables(tenths, missing, plan.wet.op, stack[index[plan.wet.key]], use_pd, dry_op, dry_amount, px, pm, pw, pd, error)
+    _build_tables(tenths, missing, plan.wet.op, stack[index[plan.wet.key]], use_pd, dry_op, dry_amount, px, pm, pw, pd)
     if exact and missing.any():
         tenths = np.where(missing, 0.0, tenths)
+    error = windowed.prefix_error(tenths, px) if exact else None
 
     if plan.family == P.CURVE:
         _curve(px, pm, stack, index[plan.curve_key], plan.curve_after_min, series, start, end, data_end,
