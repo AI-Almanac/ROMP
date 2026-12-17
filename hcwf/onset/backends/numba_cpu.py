@@ -2,7 +2,7 @@
 
 Prefix tables (rain, missing days, wet days, dry days when the definition has its own ``dry_day``, and per-veto spell
 starts) are built once per call in parallel over series. Rain is int32 tenths, or float64 mm for
-``rain_resolution: exact`` (then every table sums in time order from day 0, as `numpy.cumsum` does). A parallel
+``rain_resolution: exact`` (then ambiguous comparisons re-sum just the requested days). A parallel
 kernel then runs one job per loop iteration, scanning candidates in order and stopping at the first one that is not
 False, so no job x candidate masks are ever stored.
 
@@ -108,6 +108,45 @@ if numba is not None:
             flags |= 2
         return flags
 
+    @njit(cache=True)
+    def _rain_total(px, rain, error, s, a, b, limit):
+        """Refine prefix differences only where rounding could change a comparison.
+
+        Parameters
+        ----------
+        px : numpy.ndarray
+            Rain prefixes.
+        rain : numpy.ndarray
+            Original rain with missing days zeroed.
+        error : numpy.ndarray or None
+            Per-row bound for exact rain.
+        s : int
+            Series index.
+        a : int
+            First day, inclusive.
+        b : int
+            Last day, exclusive.
+        limit : float or int
+            Comparison threshold.
+
+        Returns
+        -------
+        float or int
+            Total for comparison with the limit.
+        """
+        if error is None:
+            return px[s, b] - px[s, a]
+        if b <= a:
+            return 0.0
+        value = px[s, b] - px[s, a]
+        if np.isfinite(value) and (error[s] == 0 or abs(value - limit) > error[s]):
+            return value
+        # Only ambiguous comparisons need to leave compiled code for math.fsum.
+        days = rain[s, a:b]
+        with numba.objmode(accurate="float64"):
+            accurate = windowed.sum_mm(days)
+        return accurate
+
     @njit(parallel=True, cache=True)
     def _build_tables(tenths, missing, wet_op, wet_amount, use_pd, dry_op, dry_amount, px, pm, pw, pd):
         """Fill the prefix tables of rain, missing days, wet days and optionally dry days, each with a leading zero.
@@ -153,7 +192,7 @@ if numba is not None:
                 pd[s, 0] = 0
             for t in range(n_time):
                 miss = missing[s, t]
-                x = 0 * tenths[s, t] if miss else tenths[s, t]
+                x = 0 if miss else tenths[s, t]
                 ax += x
                 if miss:
                     am += 1
@@ -201,7 +240,7 @@ if numba is not None:
         return length - (pm[s, u + length] - pm[s, u]) - (pw[s, u + length] - pw[s, u])
 
     @njit(parallel=True, cache=True)
-    def _build_spells(px, pm, pw, pd, use_pd, kind, length, op, amount, begin, sp):
+    def _build_spells(px, pm, pw, pd, use_pd, kind, length, op, amount, begin, sp, rain=None, error=None):
         """Fill ``sp`` cumulatively with the count of spell starts whose spell lies in the data and holds.
 
         ``sp[s, u + 1]`` counts the starts ``<= u``. Runs in parallel over series and writes ``sp`` in place. With
@@ -231,6 +270,10 @@ if numba is not None:
             The veto is "beginning within": a dry run must not continue a dry day.
         sp : numpy.ndarray of int32, shape (series, time + 1)
             Output: the cumulative count of spell starts.
+        rain : numpy.ndarray or None
+            Daily rain with missing days zeroed.
+        error : numpy.ndarray or None
+            Per-row bound for exact rain.
         """
         n_series = px.shape[0]
         n_time = px.shape[1] - 1
@@ -245,13 +288,14 @@ if numba is not None:
                         if holds and begin and u > 0 and _dry_count(pm, pw, pd, use_pd, s, u - 1, 1) == 1:
                             holds = False
                     else:
-                        holds = (pm[s, u + length] - pm[s, u] == 0) and _cmp(op, px[s, u + length] - px[s, u], amount[s])
+                        holds = pm[s, u + length] == pm[s, u] and _cmp(
+                            op, _rain_total(px, rain, error, s, u, u + length, amount[s]), amount[s])
                 if holds:
                     acc += 1
                 sp[s, u + 1] = acc
 
     @njit(parallel=True, cache=True)
-    def _first_passage(px, pm, pw, sp, amounts,
+    def _first_passage(px, pm, pw, sp, amounts, rain, error,
                        c_kind, c_first, c_last, c_since, c_op, c_key, c_count,
                        v_kind, v_length, v_place, v_first, v_last,
                        report, r_first, r_last, r_since, horizon, keep,
@@ -273,6 +317,10 @@ if numba is not None:
             The cumulative spell starts per veto.
         amounts : numpy.ndarray, shape (keys, series)
             The stacked amounts, one row per key.
+        rain : numpy.ndarray or None
+            Daily rain with missing days zeroed.
+        error : numpy.ndarray or None
+            Per-row bound for exact rain.
         c_kind : numpy.ndarray of int64, shape (conditions,)
             0 for a total, otherwise a wet-day count, per requirement.
         c_first : numpy.ndarray of int64, shape (conditions,)
@@ -350,7 +398,8 @@ if numba is not None:
                         uflags |= fl
                         continue
                     if c_kind[c] == 0:
-                        ok = _cmp(c_op[c], px[s, b] - px[s, a], amounts[c_key[c], s])
+                        limit = amounts[c_key[c], s]
+                        ok = _cmp(c_op[c], _rain_total(px, rain, error, s, a, b, limit), limit)
                     else:
                         ok = _cmp(c_op[c], pw[s, b] - pw[s, a], c_count[c])
                     if not ok:
@@ -1242,6 +1291,9 @@ def detect(plan: P.Plan, tenths: np.ndarray, missing: np.ndarray, amounts: dict[
     use_pd, dry_op, dry_amount = _dry_args(plan, stack, index)
     pd = np.empty((n_series, n_time + 1), dtype=np.int32) if use_pd else pw
     _build_tables(tenths, missing, plan.wet.op, stack[index[plan.wet.key]], use_pd, dry_op, dry_amount, px, pm, pw, pd)
+    if exact and missing.any():
+        tenths = np.where(missing, 0.0, tenths)
+    error = windowed.prefix_error(tenths, px) if exact else None
 
     if plan.family == P.CURVE:
         _curve(px, pm, stack, index[plan.curve_key], plan.curve_after_min, series, start, end, data_end,
@@ -1251,14 +1303,14 @@ def detect(plan: P.Plan, tenths: np.ndarray, missing: np.ndarray, amounts: dict[
     sp = np.zeros((len(plan.vetoes), n_series, n_time + 1), dtype=np.int32)
     for k, veto in enumerate(plan.vetoes):
         op, amount = (veto.cmp.op, stack[index[veto.cmp.key]]) if veto.cmp is not None else (0, stack[0])
-        _build_spells(px, pm, pw, pd, use_pd, veto.kind, veto.length, op, amount, veto.placement == P.BEGINS, sp[k])
+        _build_spells(px, pm, pw, pd, use_pd, veto.kind, veto.length, op, amount, veto.placement == P.BEGINS, sp[k], tenths, error)
 
     conds = plan.conditions
     c_op = [c.cmp.op if c.kind == P.TOTAL else c.op for c in conds]
     c_key = [index[c.cmp.key] if c.kind == P.TOTAL else 0 for c in conds]
     report = plan.report_first_wet and plan.report_span is not None
     r_first, r_last, r_since = plan.report_span if report else (0, 0, False)
-    _first_passage(px, pm, pw, sp, stack,
+    _first_passage(px, pm, pw, sp, stack, tenths, error,
                    _ints([c.kind for c in conds]), _ints([c.first for c in conds]), _ints([c.last for c in conds]),
                    np.array([c.since_start for c in conds], dtype=np.bool_), _ints(c_op), _ints(c_key),
                    _ints([c.count for c in conds]),

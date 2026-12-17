@@ -2,7 +2,7 @@
 
 Integer rain (tenths) is exact integer arithmetic; float rain (``rain_resolution: exact``) is summed in time order by
 a one-thread-per-row kernel, because a parallel scan would round differently. Either way results are bit-identical to
-the reference backend. Prefix tables for all series live on the device; jobs are processed in blocks of
+the reference backend. On ambiguous comparisons the host re-sums the original window. Jobs are processed in blocks of
 ``(jobs, candidates)`` cells sized from free device memory.
 
 `detect_stitched` does the same over observed history followed by a forecast, joining separate history and forecast
@@ -41,6 +41,9 @@ BYTES_PER_CELL = 400
 
 MEMORY_FRACTION = 0.4
 """Share of the free device memory (after the tables are built) one block may use."""
+
+_FALLBACK_BATCH = 65_536
+"""Maximum ambiguous windows sent to the host at once."""
 
 MAX_AUTO_CELLS = 100_000_000
 """Cap on auto-sized blocks, past which extra size no longer buys speed."""
@@ -235,6 +238,8 @@ class _Tables:
         self.horizon, self.keep = plan.horizon, plan.keep_missing
         self.amounts = {k: cp.asarray(v, dtype=cp.float64 if exact else cp.int64) for k, v in amounts.items()}
         self.n_time = tenths.shape[1]
+        if exact:
+            self._rain = np.where(missing, 0.0, tenths) if np.any(missing) else tenths
         missing = cp.asarray(missing, dtype=cp.bool_)
         x = cp.where(missing, 0, cp.asarray(tenths)).astype(cp.float64 if exact else cp.int64)
         wet_amount = self.amounts[plan.wet.key][:, None]
@@ -245,6 +250,7 @@ class _Tables:
             dry = ~missing & windowed.compare(plan.dry.op, x, self.amounts[plan.dry.key][:, None])
         self.x_shape = x.shape
         self.px = _prefix(x, x.dtype)
+        self._error = windowed.prefix_error(x, self.px) if exact else None
         del x
         self.pm = _prefix(missing, cp.int32)
         self.pw = _prefix(wet, cp.int32)
@@ -285,8 +291,38 @@ class _Tables:
                 total = self.px[:, length:] - self.px[:, :span]
                 amount = self.amounts[veto.cmp.key][:, None]
                 complete = (self.pm[:, length:] - self.pm[:, :span]) == 0
+                if self._error is not None:
+                    starts = cp.arange(span)
+                    self.correct_totals(total, amount, complete, cp.arange(len(total))[:, None], starts, starts + length)
                 holds[:, :span] = complete & windowed.compare(veto.cmp.op, total, amount)
         return _prefix(holds, cp.int32)
+
+    def correct_totals(self, total, amount, valid, series, first, last):
+        """Recompute ambiguous windows from their original days before comparing totals on the device.
+
+        Parameters
+        ----------
+        total : cupy.ndarray
+            Prefix differences to correct in place.
+        amount : cupy.ndarray
+            Limits to compare against.
+        valid : cupy.ndarray
+            Windows observable by the job.
+        series : cupy.ndarray
+            Row indices.
+        first : cupy.ndarray
+            Start days, inclusive.
+        last : cupy.ndarray
+            End days, exclusive.
+        """
+        error = self._error[series]
+        uncertain = ~cp.isfinite(total) | ((error > 0) & (cp.abs(total - amount) <= error))
+        rows, cols = cp.nonzero(valid & uncertain)
+        first, last = cp.broadcast_to(first, total.shape), cp.broadcast_to(last, total.shape)
+        for i in range(0, rows.size, _FALLBACK_BATCH):
+            r, c = rows[i:i + _FALLBACK_BATCH], cols[i:i + _FALLBACK_BATCH]
+            indices = cp.asnumpy(cp.stack((series[r, 0], first[r, c], last[r, c])))
+            total[r, c] = cp.asarray(windowed.window_totals(self._rain, *indices))
 
     def next_wet(self, series, lo):
         """Return the first wet day at or after ``lo`` in each series, ``n_time`` if there is none.
@@ -445,8 +481,12 @@ def _condition(plan_cond: P.CondPlan, tables: _Tables, job: _Block):
     a, b = windowed.span(job, plan_cond.first, plan_cond.last, plan_cond.since_start)
     ok, flags = _observe(tables, job, a, b)
     if plan_cond.kind == P.TOTAL:
+        if plan_cond.since_start and tables._error is not None:
+            b = cp.maximum(a, b)
         value = _gather(tables.px, job.series, b) - _gather(tables.px, job.series, a)
         amount = tables.amounts[plan_cond.cmp.key][job.series]
+        if tables._error is not None:
+            tables.correct_totals(value, amount, ok & job.valid, job.series, a, b)
         result = windowed.compare(plan_cond.cmp.op, value, amount)
     else:
         value = _gather(tables.pw, job.series, b) - _gather(tables.pw, job.series, a)

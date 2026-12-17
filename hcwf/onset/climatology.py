@@ -18,6 +18,7 @@ import pandas as pd
 import xarray as xr
 
 from hcwf.cache import NETCDF, Store
+from hcwf.onset.backends import windowed
 from hcwf.onset.calendar import fixed_bounds, label_keys
 from hcwf.onset.model import Definition, ThresholdSpec, resolution_of
 from hcwf.onset.units import DAYS_IN_MONTH
@@ -207,6 +208,7 @@ def _threshold_rows(spec: ThresholdSpec, x: np.ndarray, valid: np.ndarray, windo
         if spec.quantile is None or not 0 <= spec.quantile <= 1:
             raise ValueError("quantile_total needs a quantile between 0 and 1")
         sums, count = [], np.zeros(x.shape[0])
+        starts, margin = [], np.zeros(x.shape[0])
         for a, b in windows:
             xv = np.where(valid[:, a:b + 1], x[:, a:b + 1], 0.0)
             count += valid[:, a:b + 1].sum(axis=1)
@@ -215,11 +217,32 @@ def _threshold_rows(spec: ThresholdSpec, x: np.ndarray, valid: np.ndarray, windo
             cs = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(xv, axis=1)], axis=1)
             bad = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(~valid[:, a:b + 1], axis=1)], axis=1)
             totals = cs[:, spec.days:] - cs[:, :-spec.days]
+            if sequential:
+                starts.extend(range(a, b - spec.days + 2))
+                # Two totals can swap ranks only if their error intervals overlap.
+                margin = np.maximum(margin, 2 * windowed.prefix_error(xv, cs))
+                overflow = ~np.isfinite(totals)
+                margin[overflow.any(axis=1)] = np.inf  # Recheck the entire row, even if only the subtraction overflowed.
+                totals[overflow] = 0.0
             sums.append(np.where(bad[:, spec.days:] - bad[:, :-spec.days] == 0, totals, np.nan))
         if not sums:
             return np.full(x.shape[0], np.nan)
+        totals = np.concatenate(sums, axis=1)
+        del sums
+        if sequential and margin.any():
+            # Only the two ranks interpolated by nanquantile (and possible ties) need exact sums.
+            rank = spec.quantile * np.maximum(np.isfinite(totals).sum(axis=1) - 1, 0)
+            ordered = np.sort(totals, axis=1)
+            rows = np.arange(len(totals))
+            low = ordered[rows, np.floor(rank).astype(int)] - margin
+            high = ordered[rows, np.ceil(rank).astype(int)] + margin
+            del ordered
+            near = (totals >= low[:, None]) & (totals <= high[:, None])
+            rows, cols = np.nonzero(near & (margin[:, None] > 0))
+            first = np.asarray(starts)[cols]
+            totals[rows, cols] = windowed.window_totals(x, rows, first, first + spec.days)
         with np.errstate(all="ignore"):
-            out = np.nanquantile(np.concatenate(sums, axis=1), spec.quantile, axis=1)
+            out = np.nanquantile(totals, spec.quantile, axis=1)
     missing_days = n_days - count
     return np.where(missing_days / n_days > max_missing_fraction, np.nan, out)
 

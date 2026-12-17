@@ -2,7 +2,7 @@
 
 The `onset_blending` repository now lives in HCWF: training, cross-validation and live forecasts of onset blends are part of the `hcwf` package and `hcwf-run`, and use the same data readers, onset definitions, regions and run folders as benchmarking. The package was called `momp` (command `momp-run`, project ROMP) before; section 6 lists those renames.
 
-Results agree with onset_blending within a tolerance (floats to a relative 1e-9; onset days, statuses, counts and unit ids exactly), with the same procedures (onset rule, horizon, missing-rain handling, thresholds, CV folds, formulas). The parity options that make this so (`rain_resolution: exact`, `horizon: truncate`, ...) are written for you by `hcwf-run convert`.
+The converter keeps the onset rule, horizon, missing-rain handling, thresholds, CV folds and formulas. With `rain_resolution: exact`, HCWF sums only the days in each window. Near a threshold, this can change an onset date if rounding in onset_blending's cumulative sums affected the comparison.
 
 ## 1. The short version
 
@@ -17,7 +17,7 @@ hcwf-run -p india.yaml                                       # writes runs/<name
 hcwf-run forecast runs/<name>/blend/trained.blend --forecast aifs=live/aifs.nc --issue-date 2026-06-09 -o out/india/2026-06-09
 ```
 
-Existing `trained.blend` files keep working: `hcwf-run forecast old/trained.blend ...` reads files with the format ids `onset-blending/trained-blend` (onset_blending) and `momp/trained-blend` (momp) as well as `hcwf/trained-blend`. Loaded old files forecast exactly as before but are not written again; retrain to get an `hcwf/trained-blend` file. On the synthetic test data, forecasting with a file trained by onset_blending and with the file retrained from its converted config gave byte-identical `blended_forecast_probabilities.csv`.
+Existing `trained.blend` files keep working: `hcwf-run forecast old/trained.blend ...` reads files with the format ids `onset-blending/trained-blend` (onset_blending) and `momp/trained-blend` (momp) as well as `hcwf/trained-blend`. Retrain to write an `hcwf/trained-blend` file. On the synthetic test data, forecasting with a file trained by onset_blending and with the file retrained from its converted config gave byte-identical `blended_forecast_probabilities.csv`.
 
 ## 2. Commands
 

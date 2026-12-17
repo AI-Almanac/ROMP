@@ -1,20 +1,17 @@
-"""hcwf's onset backends reproduce onset_blending's onset search exactly under the parity options.
-
-The oracles (tests/blend/_oracle) are copies of onset_blending@1e6d696: its `find_onsets` and the legacy
-`find_onsets_batch` it was checked against. Random float rain (NaN, exact ties, short series, truncated
-forecast-style horizons) goes through the reference, numba and GPU backends with rain_resolution "exact",
-and every onset day must equal the oracle's.
-"""
+"""Check blending's search procedure, with each rainfall window rounded once from its binary64 inputs."""
 from __future__ import annotations
 
 import itertools
 import re
+from fractions import Fraction
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from _oracle import legacy_onset_utils as legacy
-from _oracle.onset_rule import OnsetRule, find_onsets
+from _oracle import onset_rule
+from _oracle.onset_rule import OnsetRule, _prefix_sums
 from hcwf.config.convert_specs import rule_body
 from hcwf.onset import definition as D
 from hcwf.onset import plan as P
@@ -106,6 +103,26 @@ def assert_same(a, b):
     np.testing.assert_array_equal(np.nan_to_num(a, nan=-1), np.nan_to_num(b, nan=-1))
 
 
+class _ExactPrefix(np.ndarray):
+    """Keep the oracle's rain prefixes rational until it subtracts the endpoints of a window."""
+
+    def __sub__(self, other):
+        return np.asarray(super().__sub__(other), dtype=float)
+
+
+def _prefix(values, dtype=None):
+    if dtype is not None:  # Integer day counts already sum exactly.
+        return _prefix_sums(values, dtype)
+    rain = np.frompyfunc(Fraction.from_float, 1, 1)(values)
+    return _prefix_sums(rain).view(_ExactPrefix)
+
+
+def find_onsets(*args, **kwargs):
+    """Run the original blender's decisions with independently rounded window totals."""
+    with patch.object(onset_rule, "_prefix_sums", _prefix):
+        return onset_rule.find_onsets(*args, **kwargs)
+
+
 def rule_grid():
     """Every option combination blending supports (same-shaped configs, small windows to keep it quick)."""
     for trigger, wet_cmp, tot_cmp, anchor in itertools.product(
@@ -170,21 +187,26 @@ def test_the_production_rule_with_45_forecast_leads(backend, short):
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-def test_float_ties_follow_blendings_prefix_sum_differences(backend):
-    """Exact decimal sums and float prefix-sum differences disagree on ties; exact resolution reproduces blending's."""
+def test_float_ties_use_window_totals(backend):
+    """Exercise the rounding-sensitive cases where the original blender reports a different date."""
     rng = np.random.default_rng(5)
     r = rule(window=3, follow_days=0, wet_day_min_mm=0.1)
     series = np.round(rng.uniform(0.1, 9.9, (4000, 40)), 1)
     thr = np.round(rng.uniform(5, 25, 4000), 1)
     expected = find_onsets(series, thr, np.ones(4000), r, reject_if_short_followup=True)
     assert_same(run_hcwf(r, series, thr, np.ones(4000), backend, horizon="reject"), expected)
-    tenths = np.rint(series * 10).astype(np.int64)
-    decimal = np.full(4000, np.nan)
-    for i in range(4000):
-        sums = np.convolve(tenths[i], np.ones(3, dtype=np.int64), "valid")
-        hit = np.flatnonzero(sums > int(round(thr[i] * 10)))
-        decimal[i] = hit[0] + 1 if len(hit) else np.nan
-    assert (np.nan_to_num(decimal, nan=-1) != np.nan_to_num(expected[0], nan=-1)).any(), "no float tie was exercised"
+    old = onset_rule.find_onsets(series, thr, np.ones(4000), r, reject_if_short_followup=True)
+    assert not np.array_equal(old, expected, equal_nan=True), "no rounding-sensitive trigger was exercised"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_strict_trigger_and_dry_veto_at_adjacent_floats(backend):
+    """A total of 20 mm fails the trigger, while a 5 mm follow-up avoids the veto."""
+    r = rule(window=3, follow_days=10, mode="window_sum", sum_window=10, sum_min_mm=5.0)
+    rows = [[1.2, 16, 0, 1, 16, 3] + [1] * 10, [0, 0, 0, 1, np.nextafter(17., 18.), 2] + [1] * 10]
+    rows += [[0, 0, 0, 24.8, 2, 2, mm] + [0] * 9 for mm in (5., np.nextafter(5., 0.))]
+    got = run_hcwf(r, rows, np.full(4, 20.), np.ones(4), backend, horizon="reject")
+    assert_same(got, [[np.nan, 4., 4., np.nan]])
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -224,7 +246,8 @@ def test_legacy_find_onsets_batch_oracle(backend, mode, short):
         series = random_rain(rng, 80, 50)
         thr = thresholds_for(rng, 80)
         starts = np.vstack([np.ones(80), rng.integers(1, 30, 80)])
-        old = legacy.find_onsets_batch(series, thr, starts, _legacy(r), reject_if_short_followup=short)
+        with patch.object(legacy, "_row_prefix_sum", _prefix):
+            old = legacy.find_onsets_batch(series, thr, starts, _legacy(r), reject_if_short_followup=short)
         got = run_hcwf(r, series, thr, starts, backend, horizon="reject" if short else "truncate")
         assert_same(got, old)
 
