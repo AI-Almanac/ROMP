@@ -173,8 +173,8 @@ def _threshold_rows(spec: ThresholdSpec, x: np.ndarray, valid: np.ndarray, windo
     max_missing_fraction : float, default MAX_MISSING_FRACTION
         A series with a larger fraction of its window days missing is NaN.
     sequential : bool, default False
-        Sum day by day per year and add the years with Kahan compensation, the order of blending's totals (used for
-        exact rain).
+        Exact rain uses daily sums per year and Kahan compensation across years for means. For quantiles,
+        sum the original millimetres within each window and round each total once.
 
     Returns
     -------
@@ -212,9 +212,13 @@ def _threshold_rows(spec: ThresholdSpec, x: np.ndarray, valid: np.ndarray, windo
             count += valid[:, a:b + 1].sum(axis=1)
             if xv.shape[1] < spec.days:
                 continue
-            cs = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(xv, axis=1)], axis=1)
+            if sequential:
+                from hcwf.onset.backends.numba_cpu import rolling_totals
+                totals = rolling_totals(xv, spec.days)
+            else:
+                cs = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(xv, axis=1)], axis=1)
+                totals = cs[:, spec.days:] - cs[:, :-spec.days]
             bad = np.concatenate([np.zeros((x.shape[0], 1)), np.cumsum(~valid[:, a:b + 1], axis=1)], axis=1)
-            totals = cs[:, spec.days:] - cs[:, :-spec.days]
             sums.append(np.where(bad[:, spec.days:] - bad[:, :-spec.days] == 0, totals, np.nan))
         if not sums:
             return np.full(x.shape[0], np.nan)
@@ -250,7 +254,9 @@ def compute_threshold(spec: ThresholdSpec, rain, years: tuple[int, int], *,
     (grid cell or unit: the spatial dims are whatever ``rain`` has, so a unit series gives a unit threshold) is NaN when
     more than ``max_missing_fraction`` (default 10 %; 1.0 never) of its reference days are missing.
 
-    Options reproducing onset_blending's computed threshold: ``max_missing_fraction=1.0``, ``partial_years=True``
+    In exact mode, each running total used for a quantile is rounded once from the days in its own window.
+
+    Options reproducing onset_blending's computed mean threshold: ``max_missing_fraction=1.0``, ``partial_years=True``
     (a year whose window is only partly in the data counts its days, where by default it is skipped) and float rain
     (``rain_resolution "exact"``: millimetres are used as they are, summed day by day per year and the years added with
     Kahan compensation, the order of blending's per-file totals and groupby sum). The caller sets ``days`` (blending

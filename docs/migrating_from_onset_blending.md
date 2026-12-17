@@ -2,7 +2,9 @@
 
 The `onset_blending` repository now lives in HCWF: training, cross-validation and live forecasts of onset blends are part of the `hcwf` package and `hcwf-run`, and use the same data readers, onset definitions, regions and run folders as benchmarking. The package was called `momp` (command `momp-run`, project ROMP) before; section 6 lists those renames.
 
-Results agree with onset_blending within a tolerance (floats to a relative 1e-9; onset days, statuses, counts and unit ids exactly), with the same procedures (onset rule, horizon, missing-rain handling, thresholds, CV folds, formulas). The parity options that make this so (`rain_resolution: exact`, `horizon: truncate`, ...) are written for you by `hcwf-run convert`.
+`hcwf-run convert` sets the options that reproduce the old search procedure, including `rain_resolution: exact` and `horizon: truncate`. Away from rainfall threshold ties, the parity tests expect matching onset days, statuses, counts and unit IDs, with a relative tolerance of 1e-9 for floating-point outputs.
+
+**Rainfall at a threshold.** In exact mode, HCWF uses the stored float64 rainfall values and rounds each window total once to float64. The old blender subtracted cumulative totals, so rain before the window could change whether a trigger passed or a dry spell ruled it out. For example, a three-day window of 1, 16 and 3 mm now always fails a rule requiring more than 20 mm and passes one requiring at least 20 mm. The same rule applies to rolling totals used to estimate a threshold from a quantile. Corrected dates and thresholds can change derived features and probabilities. Retrain affected blends to use the same calculation for training and live forecasts.
 
 ## 1. The short version
 
@@ -17,7 +19,7 @@ hcwf-run -p india.yaml                                       # writes runs/<name
 hcwf-run forecast runs/<name>/blend/trained.blend --forecast aifs=live/aifs.nc --issue-date 2026-06-09 -o out/india/2026-06-09
 ```
 
-Existing `trained.blend` files keep working: `hcwf-run forecast old/trained.blend ...` reads files with the format ids `onset-blending/trained-blend` (onset_blending) and `momp/trained-blend` (momp) as well as `hcwf/trained-blend`. Loaded old files forecast exactly as before but are not written again; retrain to get an `hcwf/trained-blend` file. On the synthetic test data, forecasting with a file trained by onset_blending and with the file retrained from its converted config gave byte-identical `blended_forecast_probabilities.csv`.
+HCWF can still read existing `trained.blend` files in the `onset-blending/trained-blend` and `momp/trained-blend` formats. Running `hcwf-run forecast old/trained.blend ...` uses the current onset calculation for live forecasts. Retraining writes the `hcwf/trained-blend` format.
 
 ## 2. Commands
 

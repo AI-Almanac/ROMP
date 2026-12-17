@@ -2,7 +2,7 @@
 search_start variants, onset_count and Definition.windows().
 
 Backends must agree on every option (the stitched search against the reference on the explicit concatenation);
-the engine-level options are checked against the blending oracle (tests/blend/_oracle).
+the engine-level options use blending as the oracle away from floating-point ties.
 """
 from __future__ import annotations
 
@@ -13,8 +13,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from _oracle.onset_rule import find_onsets
-from test_onset_parity import BACKENDS, HEAD, assert_same, random_rain, rule
+from test_onset_parity import BACKENDS, HEAD, assert_same, expected_dates, random_rain, rule
 from hcwf.onset import definition as D
 from hcwf.onset import engine
 from hcwf.onset import plan as P
@@ -221,8 +220,8 @@ def observed_case(rng, n_years=2, n_cell=6, nan=0.01):
 
 def oracle_year(da, thr, year, starts, short=True, window=3):
     sel = da.sel(time=str(year)).values
-    return find_onsets(sel, thr, starts, rule(window=window, follow_days=10, min_dry_days=4, dry_day_min_mm=1.0),
-                       reject_if_short_followup=short)
+    return expected_dates(sel, thr, starts, rule(window=window, follow_days=10, min_dry_days=4, dry_day_min_mm=1.0),
+                          reject_if_short_followup=short)
 
 
 def onset_days(ds, year0=2001):
@@ -332,8 +331,8 @@ def test_forecast_truncate_variants_and_counts_match_blending(backend):
     for t in range(n_init):
         series = da.values[t].reshape(n_member * n_cell, n_leads)
         starts = np.vstack([np.ones(n_member * n_cell), np.full(n_member * n_cell, cutoff_lead[t])])
-        want = find_onsets(series, np.tile(thr, n_member), starts,
-                           rule(window=3, follow_days=10, min_dry_days=4, dry_day_min_mm=1.0))
+        want = expected_dates(series, np.tile(thr, n_member), starts,
+                              rule(window=3, follow_days=10, min_dry_days=4, dry_day_min_mm=1.0))
         for v in range(2):
             lead = ds["onset_lead"].isel(init_time=t, season=0, start=v).values.reshape(n_member * n_cell)
             assert_same(lead, want[v])
@@ -381,7 +380,6 @@ def test_exact_ingest_keeps_float_millimetres_and_the_default_is_unchanged():
 
 
 def test_exact_curve_rules_are_refused():
-    defn = D.load("sivakumar") if False else None
     plan = P.compile(D.loads(HEAD + "wet_day: at least 1 mm\nthresholds: {base: {mean daily rain: true}}\n"
                                     "curve: {accumulate: rain minus base, onset: day after minimum}\n"))
     with pytest.raises(NotImplementedError, match="curve"):

@@ -2,7 +2,7 @@
 
 Prefix tables (rain, missing days, wet days, dry days when the definition has its own ``dry_day``, and per-veto spell
 starts) are built once per call in parallel over series. Rain is int32 tenths, or float64 mm for
-``rain_resolution: exact`` (then every table sums in time order from day 0, as `numpy.cumsum` does). A parallel
+``rain_resolution: exact`` (where ambiguous comparisons use only the original days inside the window). A parallel
 kernel then runs one job per loop iteration, scanning candidates in order and stopping at the first one that is not
 False, so no job x candidate masks are ever stored.
 
@@ -108,8 +108,223 @@ if numba is not None:
             flags |= 2
         return flags
 
+    @njit(inline="always")
+    def _residual(a, b, total):
+        """Recover the rounding error of one finite addition with FastTwoSum, larger magnitude first.
+
+        Parameters
+        ----------
+        a : float
+            First addend.
+        b : float
+            Second addend.
+        total : float
+            Their rounded sum.
+
+        Returns
+        -------
+        float
+            The exact residual. Reassociation or fast-math would invalidate this identity.
+        """
+        if abs(a) >= abs(b):
+            return b - (total - a)
+        return a - (total - b)
+
+    @njit(inline="always")
+    def _error_bound(length, largest, residual):
+        """Bound the difference between any prefix difference and its correctly rounded window total.
+
+        The exact window is the difference of the two stored prefixes plus the intervening residuals.
+        Round their bound outwards and allow one spacing each for subtraction and final rounding. The
+        factor two also covers rounding the distance from the threshold. See the matching CUDA kernel.
+
+        Parameters
+        ----------
+        length : int
+            Number of daily additions.
+        largest : float
+            Largest absolute prefix.
+        residual : float
+            Largest absolute addition residual.
+
+        Returns
+        -------
+        float
+            Zero when the prefixes were exact, infinity if the row needs the reference overflow path.
+        """
+        if residual == 0.0:
+            return 0.0
+        radius = np.nextafter(length * residual, np.inf)
+        magnitude = np.nextafter(2.0 * largest + radius, np.inf)
+        if not np.isfinite(magnitude):
+            return np.inf
+        spacing = np.nextafter(magnitude, np.inf) - magnitude
+        return 2.0 * (radius + 2.0 * spacing)
+
+    @njit(inline="always")
+    def _add_partial(parts, size, carry):
+        """Add one value to a non-overlapping expansion without losing its residuals.
+
+        Parameters
+        ----------
+        parts : numpy.ndarray of float64
+            Workspace for the partial sums, from smallest to largest magnitude.
+        size : int
+            Number of occupied slots.
+        carry : float
+            Daily contribution, negated when removing a day from a sliding window.
+
+        Returns
+        -------
+        int
+            Number of partials needed after this addition.
+        """
+        if carry == 0.0:
+            return size
+        used = 0
+        for j in range(size):
+            term = parts[j]
+            total = carry + term
+            low = _residual(carry, term, total)
+            if low != 0.0:
+                parts[used] = low
+                used += 1
+            carry = total
+        if carry != 0.0:
+            parts[used] = carry
+            used += 1
+        return used
+
+    @njit(inline="always")
+    def _rounded_parts(parts, size):
+        """Round a partial-sum expansion once, keeping the original expansion intact.
+
+        Numba does not support math.fsum. At a half-way tie, even an arbitrarily small
+        remaining partial of the same sign as the residual tips the result to the next float.
+
+        Parameters
+        ----------
+        parts : numpy.ndarray of float64
+            Partial sums in increasing magnitude.
+        size : int
+            Number of partials.
+
+        Returns
+        -------
+        float
+            The nearest binary64 total.
+        """
+        result = 0.0
+        for j in range(size - 1, -1, -1):
+            total = result + parts[j]
+            low = _residual(result, parts[j], total)
+            result = total
+            if low != 0.0:
+                if j > 0 and (parts[j - 1] > 0) == (low > 0):
+                    adjacent = np.nextafter(result, np.inf if low > 0 else -np.inf)
+                    if adjacent - result == 2.0 * low:
+                        result = adjacent
+                break
+        return result
+
+    @njit(cache=True)
+    def _window_sum(rain, pm, s, a, b):
+        """Round the sum of the window once using non-overlapping partial sums, as in math.fsum.
+
+        Parameters
+        ----------
+        rain : numpy.ndarray of float64
+            Daily rain by series.
+        pm : numpy.ndarray of int32
+            Prefix counts of missing days.
+        s : int
+            Row index.
+        a : int
+            Inclusive start.
+        b : int
+            Exclusive end.
+
+        Returns
+        -------
+        float
+            The window total in mm.
+        """
+        parts = np.empty(b - a, dtype=np.float64)
+        size = 0
+        for t in range(a, b):
+            if pm[s, t + 1] == pm[s, t]:
+                size = _add_partial(parts, size, rain[s, t])
+        return _rounded_parts(parts, size)
+
     @njit(parallel=True, cache=True)
-    def _build_tables(tenths, missing, wet_op, wet_amount, use_pd, dry_op, dry_amount, px, pm, pw, pd):
+    def _rolling_totals(x, width):
+        """Slide an expansion over each row, rounding each output without rounding the running state.
+
+        Parameters
+        ----------
+        x : numpy.ndarray of float64, shape (series, time)
+            Daily millimetres with missing days zeroed.
+        width : int
+            Days in one window.
+
+        Returns
+        -------
+        numpy.ndarray of float64
+            All complete totals by series and start day.
+        """
+        n, days = x.shape
+        out = np.empty((n, days - width + 1), dtype=np.float64)
+        for s in prange(n):
+            # At most one new residual per addition or removal, even with signed input.
+            parts = np.empty(2 * days, dtype=np.float64)
+            size = 0
+            for t in range(days):
+                if t >= width:
+                    size = _add_partial(parts, size, -x[s, t - width])
+                size = _add_partial(parts, size, x[s, t])
+                if t >= width - 1:
+                    out[s, t - width + 1] = _rounded_parts(parts, size)
+        return out
+
+    @njit(inline="always")
+    def _rain_cmp(rain, bounds, px, pm, s, a, b, op, amount):
+        """Compare rainfall with a threshold, refining only numerically ambiguous intervals.
+
+        Parameters
+        ----------
+        rain : numpy.ndarray
+            Original daily rain.
+        bounds : numpy.ndarray of float64 or None
+            Error bounds per series, absent for integer rain.
+        px : numpy.ndarray
+            Rain prefixes.
+        pm : numpy.ndarray
+            Prefix counts of missing days.
+        s : int
+            Row index.
+        a : int
+            Inclusive start.
+        b : int
+            Exclusive end.
+        op : int
+            Comparison operator.
+        amount : int or float
+            Threshold in the input units.
+
+        Returns
+        -------
+        bool
+            The result with the original comparison operator and threshold.
+        """
+        if bounds is not None and b <= a:
+            return _cmp(op, 0.0, amount)
+        value = px[s, b] - px[s, a]
+        if bounds is not None and bounds[s] != 0.0 and abs(value - amount) <= bounds[s]:
+            return _cmp(op, _window_sum(rain, pm, s, a, b), amount)
+        return _cmp(op, value, amount)
+
+    @njit(parallel=True, cache=True)
+    def _build_tables(tenths, missing, wet_op, wet_amount, use_pd, dry_op, dry_amount, px, pm, pw, pd, bounds):
         """Fill the prefix tables of rain, missing days, wet days and optionally dry days, each with a leading zero.
 
         Runs in parallel over series. Without ``use_pd``, ``pd`` is never touched. Missing days contribute zero rain and
@@ -139,11 +354,14 @@ if numba is not None:
             Output: the prefix counts of wet days.
         pd : numpy.ndarray of int32, shape (series, time + 1)
             Output: the prefix counts of dry days, written only with ``use_pd``.
+        bounds : numpy.ndarray of float64 or None
+            Output: the comparison error bound per row for exact rain, absent for integer rain.
         """
         n_series, n_time = tenths.shape
         for s in prange(n_series):
             px[s, 0] = 0
             ax = px[s, 0]
+            largest = residual = 0.0
             am = 0
             aw = 0
             ad = 0
@@ -153,8 +371,12 @@ if numba is not None:
                 pd[s, 0] = 0
             for t in range(n_time):
                 miss = missing[s, t]
-                x = 0 * tenths[s, t] if miss else tenths[s, t]
+                x = 0 if miss else tenths[s, t]
+                before = ax
                 ax += x
+                if bounds is not None:
+                    largest = max(largest, abs(ax))
+                    residual = max(residual, abs(_residual(before, x, ax))) if np.isfinite(ax) else np.inf
                 if miss:
                     am += 1
                 else:
@@ -167,6 +389,8 @@ if numba is not None:
                 pw[s, t + 1] = aw
                 if use_pd:
                     pd[s, t + 1] = ad
+            if bounds is not None:
+                bounds[s] = _error_bound(n_time, largest, residual)
 
     @njit(inline="always")
     def _dry_count(pm, pw, pd, use_pd, s, u, length):
@@ -201,7 +425,7 @@ if numba is not None:
         return length - (pm[s, u + length] - pm[s, u]) - (pw[s, u + length] - pw[s, u])
 
     @njit(parallel=True, cache=True)
-    def _build_spells(px, pm, pw, pd, use_pd, kind, length, op, amount, begin, sp):
+    def _build_spells(rain, bounds, px, pm, pw, pd, use_pd, kind, length, op, amount, begin, sp):
         """Fill ``sp`` cumulatively with the count of spell starts whose spell lies in the data and holds.
 
         ``sp[s, u + 1]`` counts the starts ``<= u``. Runs in parallel over series and writes ``sp`` in place. With
@@ -209,6 +433,10 @@ if numba is not None:
 
         Parameters
         ----------
+        rain : numpy.ndarray of int32 or float64, shape (series, time)
+            Original daily rain.
+        bounds : numpy.ndarray of float64 or None
+            Comparison error bounds per series, absent for integer rain.
         px : numpy.ndarray of int64 or float64, shape (series, time + 1)
             The prefix sums of rain.
         pm : numpy.ndarray of int32, shape (series, time + 1)
@@ -245,13 +473,14 @@ if numba is not None:
                         if holds and begin and u > 0 and _dry_count(pm, pw, pd, use_pd, s, u - 1, 1) == 1:
                             holds = False
                     else:
-                        holds = (pm[s, u + length] - pm[s, u] == 0) and _cmp(op, px[s, u + length] - px[s, u], amount[s])
+                        holds = pm[s, u + length] == pm[s, u] and _rain_cmp(
+                            rain, bounds, px, pm, s, u, u + length, op, amount[s])
                 if holds:
                     acc += 1
                 sp[s, u + 1] = acc
 
     @njit(parallel=True, cache=True)
-    def _first_passage(px, pm, pw, sp, amounts,
+    def _first_passage(rain, bounds, px, pm, pw, sp, amounts,
                        c_kind, c_first, c_last, c_since, c_op, c_key, c_count,
                        v_kind, v_length, v_place, v_first, v_last,
                        report, r_first, r_last, r_since, horizon, keep,
@@ -263,6 +492,10 @@ if numba is not None:
 
         Parameters
         ----------
+        rain : numpy.ndarray of int32 or float64, shape (series, time)
+            Original daily rain.
+        bounds : numpy.ndarray of float64 or None
+            Comparison error bounds per series, absent for integer rain.
         px : numpy.ndarray of int64 or float64, shape (series, time + 1)
             The prefix sums of rain.
         pm : numpy.ndarray of int32, shape (series, time + 1)
@@ -350,7 +583,7 @@ if numba is not None:
                         uflags |= fl
                         continue
                     if c_kind[c] == 0:
-                        ok = _cmp(c_op[c], px[s, b] - px[s, a], amounts[c_key[c], s])
+                        ok = _rain_cmp(rain, bounds, px, pm, s, a, b, c_op[c], amounts[c_key[c], s])
                     else:
                         ok = _cmp(c_op[c], pw[s, b] - pw[s, a], c_count[c])
                     if not ok:
@@ -1099,6 +1332,29 @@ if numba is not None:
             day[j] = arg + 1 if after else arg
 
 
+def rolling_totals(x: np.ndarray, width: int) -> np.ndarray:
+    """Compute exact rainfall totals for quantiles, including windows with large cancelling inputs.
+
+    Parameters
+    ----------
+    x : numpy.ndarray of float64, shape (series, time)
+        Finite daily rain in mm, zero on missing days.
+    width : int
+        Number of days in each interval.
+
+    Returns
+    -------
+    numpy.ndarray of float64
+        All complete totals by series and start day.
+    """
+    if numba is not None and width <= x.shape[1]:
+        peak = max(x.max(initial=0.0), -x.min(initial=0.0))
+        if peak <= np.finfo(np.float64).max / (2.0 * width):
+            return _rolling_totals(x, width)
+    from hcwf.onset.backends import exact
+    return exact.rolling_totals(x, width)
+
+
 def _ints(values) -> np.ndarray:
     """Return a sequence of ints as a small int64 array.
 
@@ -1241,7 +1497,13 @@ def detect(plan: P.Plan, tenths: np.ndarray, missing: np.ndarray, amounts: dict[
     pw = np.empty((n_series, n_time + 1), dtype=np.int32)
     use_pd, dry_op, dry_amount = _dry_args(plan, stack, index)
     pd = np.empty((n_series, n_time + 1), dtype=np.int32) if use_pd else pw
-    _build_tables(tenths, missing, plan.wet.op, stack[index[plan.wet.key]], use_pd, dry_op, dry_amount, px, pm, pw, pd)
+    bounds = np.empty(n_series, dtype=np.float64) if exact else None
+    _build_tables(tenths, missing, plan.wet.op, stack[index[plan.wet.key]], use_pd, dry_op, dry_amount,
+                  px, pm, pw, pd, bounds)
+    if exact and not np.isfinite(bounds).all():
+        # A finite input can still overflow a prefix. The reference handles intermediate overflow.
+        from hcwf.onset.backends import reference
+        return reference.detect(plan, tenths, missing, amounts, jobs)
 
     if plan.family == P.CURVE:
         _curve(px, pm, stack, index[plan.curve_key], plan.curve_after_min, series, start, end, data_end,
@@ -1251,14 +1513,15 @@ def detect(plan: P.Plan, tenths: np.ndarray, missing: np.ndarray, amounts: dict[
     sp = np.zeros((len(plan.vetoes), n_series, n_time + 1), dtype=np.int32)
     for k, veto in enumerate(plan.vetoes):
         op, amount = (veto.cmp.op, stack[index[veto.cmp.key]]) if veto.cmp is not None else (0, stack[0])
-        _build_spells(px, pm, pw, pd, use_pd, veto.kind, veto.length, op, amount, veto.placement == P.BEGINS, sp[k])
+        _build_spells(tenths, bounds, px, pm, pw, pd, use_pd, veto.kind, veto.length, op, amount,
+                      veto.placement == P.BEGINS, sp[k])
 
     conds = plan.conditions
     c_op = [c.cmp.op if c.kind == P.TOTAL else c.op for c in conds]
     c_key = [index[c.cmp.key] if c.kind == P.TOTAL else 0 for c in conds]
     report = plan.report_first_wet and plan.report_span is not None
     r_first, r_last, r_since = plan.report_span if report else (0, 0, False)
-    _first_passage(px, pm, pw, sp, stack,
+    _first_passage(tenths, bounds, px, pm, pw, sp, stack,
                    _ints([c.kind for c in conds]), _ints([c.first for c in conds]), _ints([c.last for c in conds]),
                    np.array([c.since_start for c in conds], dtype=np.bool_), _ints(c_op), _ints(c_key),
                    _ints([c.count for c in conds]),
@@ -1410,7 +1673,7 @@ def detect_stitched(plan: P.Plan, hist_tenths: np.ndarray, hist_missing: np.ndar
     fpm = np.empty((n_fc_series, n_fc + 1), dtype=np.int32)
     fpw = np.empty((n_fc_series, n_fc + 1), dtype=np.int32)
     fpd = np.empty((n_fc_series, n_fc + 1), dtype=np.int32) if use_pd else fpw
-    _build_tables(fc_tenths, fc_missing, plan.wet.op, wet_amount, use_pd, dry_op, dry_amount, fpx, fpm, fpw, fpd)
+    _build_tables(fc_tenths, fc_missing, plan.wet.op, wet_amount, use_pd, dry_op, dry_amount, fpx, fpm, fpw, fpd, None)
 
     if plan.family == P.CURVE:
         _curve_s(hpx, hpm, fpx, fpm, stack, index[plan.curve_key], plan.curve_after_min, c0, series, cell_idx, split,
@@ -1437,7 +1700,7 @@ def detect_stitched(plan: P.Plan, hist_tenths: np.ndarray, hist_missing: np.ndar
         hsp_parts.append(sp_k)
         offsets.append(total_rows)
         total_rows += len(vcell)
-        _build_spells(fpx, fpm, fpw, fpd, use_pd, veto.kind, veto.length, op, stack[key], begin, fsp[k])
+        _build_spells(fc_tenths, None, fpx, fpm, fpw, fpd, use_pd, veto.kind, veto.length, op, stack[key], begin, fsp[k])
     hsp = np.concatenate(hsp_parts) if hsp_parts else np.zeros((0, width + 1), dtype=np.int32)
 
     conds = plan.conditions

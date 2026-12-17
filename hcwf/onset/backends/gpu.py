@@ -1,9 +1,8 @@
 """CuPy backend: the reference algorithm (prefix tables, full candidate masks, first non-False via argmax) on the GPU.
 
-Integer rain (tenths) is exact integer arithmetic; float rain (``rain_resolution: exact``) is summed in time order by
-a one-thread-per-row kernel, because a parallel scan would round differently. Either way results are bit-identical to
-the reference backend. Prefix tables for all series live on the device; jobs are processed in blocks of
-``(jobs, candidates)`` cells sized from free device memory.
+Rain in tenths uses integer prefix sums. For float64 rain a one-thread-per-row kernel also bounds the rounding
+error of any window. Only ambiguous comparisons need a second pass on the host, using the original daily values.
+Prefix tables live on the device. Jobs are processed in blocks sized from free device memory.
 
 `detect_stitched` does the same over observed history followed by a forecast, joining separate history and forecast
 tables at each job's split instead of copying history.
@@ -18,6 +17,7 @@ import numpy as np
 
 from hcwf.onset import plan as P
 from hcwf.onset.backends import windowed
+from hcwf.onset.backends.exact import window_totals
 from hcwf.onset.model import Detection, Jobs, Status, StitchedJobs
 
 try:
@@ -44,6 +44,10 @@ MEMORY_FRACTION = 0.4
 
 MAX_AUTO_CELLS = 100_000_000
 """Cap on auto-sized blocks, past which extra size no longer buys speed."""
+
+
+_FALLBACK_BATCH = 65_536
+"""Maximum number of ambiguous windows to send to the host at once."""
 
 
 def available() -> bool:
@@ -235,8 +239,18 @@ class _Tables:
         self.horizon, self.keep = plan.horizon, plan.keep_missing
         self.amounts = {k: cp.asarray(v, dtype=cp.float64 if exact else cp.int64) for k, v in amounts.items()}
         self.n_time = tenths.shape[1]
+        if exact:
+            self._rain = np.asarray(tenths, dtype=np.float64)
+            if np.any(missing):
+                self._rain = np.where(missing, 0.0, self._rain)
         missing = cp.asarray(missing, dtype=cp.bool_)
-        x = cp.where(missing, 0, cp.asarray(tenths)).astype(cp.float64 if exact else cp.int64)
+        if exact:
+            x = cp.asarray(self._rain)
+            self.px, self._error = _row_cumsum(x)
+        else:
+            x = cp.where(missing, 0, cp.asarray(tenths)).astype(cp.int64)
+            self.px = _prefix(x, cp.int64)
+            self._error = None
         wet_amount = self.amounts[plan.wet.key][:, None]
         wet = ~missing & windowed.compare(plan.wet.op, x, wet_amount)
         if plan.dry is None:
@@ -244,7 +258,6 @@ class _Tables:
         else:
             dry = ~missing & windowed.compare(plan.dry.op, x, self.amounts[plan.dry.key][:, None])
         self.x_shape = x.shape
-        self.px = _prefix(x, x.dtype)
         del x
         self.pm = _prefix(missing, cp.int32)
         self.pw = _prefix(wet, cp.int32)
@@ -285,8 +298,40 @@ class _Tables:
                 total = self.px[:, length:] - self.px[:, :span]
                 amount = self.amounts[veto.cmp.key][:, None]
                 complete = (self.pm[:, length:] - self.pm[:, :span]) == 0
+                if self._error is not None:
+                    series = cp.arange(self.x_shape[0])[:, None]
+                    starts = cp.arange(span)
+                    self.correct_totals(total, amount, complete, series, starts, starts + length)
                 holds[:, :span] = complete & windowed.compare(veto.cmp.op, total, amount)
         return _prefix(holds, cp.int32)
+
+    def correct_totals(self, total, amount, valid, series, first, last):
+        """Recompute ambiguous window totals in place before comparing them on the device.
+
+        Parameters
+        ----------
+        total : cupy.ndarray of float64, shape (rows, windows)
+            Rainfall estimated by subtracting rounded prefixes.
+        amount : cupy.ndarray of float64, shape (rows, 1)
+            The thresholds against which the totals will be compared.
+        valid : cupy.ndarray of bool, shape (rows, windows)
+            Windows whose result is needed.
+        series : cupy.ndarray of int64, shape (rows, 1)
+            The original rainfall series of each row.
+        first : cupy.ndarray of int64
+            Start indices, broadcastable to the shape of ``total``.
+        last : cupy.ndarray of int64
+            Exclusive end indices, broadcastable to the shape of ``total``.
+        """
+        error = self._error[series]
+        # A non-finite prefix difference is ambiguous even if the window itself is finite.
+        uncertain = valid & (error != 0) & ~(cp.abs(total - amount) > error)
+        rows, cols = cp.nonzero(uncertain)
+        first, last = cp.broadcast_to(first, total.shape), cp.broadcast_to(last, total.shape)
+        for i in range(0, rows.size, _FALLBACK_BATCH):
+            r, c = rows[i:i + _FALLBACK_BATCH], cols[i:i + _FALLBACK_BATCH]
+            indices = cp.asnumpy(cp.stack((series[r, 0], first[r, c], last[r, c])))
+            total[r, c] = cp.asarray(window_totals(self._rain, *indices))
 
     def next_wet(self, series, lo):
         """Return the first wet day at or after ``lo`` in each series, ``n_time`` if there is none.
@@ -314,9 +359,11 @@ _ROW_CUMSUM = None
 
 
 def _row_cumsum(values):
-    """Return float64 prefix sums with a leading zero column, each row added in time order (as ``np.cumsum`` does).
+    """Return float64 prefix sums and an error bound for each row.
 
-    One CUDA thread sums one row without fused multiply-add, so the rounding equals NumPy's.
+    Each thread uses FastTwoSum to measure the residual of each addition. As in the CPU backend, the sum of
+    residuals over any interval is bounded by the column count times the largest absolute residual. If none
+    were lost, the difference of prefixes is already a single correctly rounded subtraction.
 
     Parameters
     ----------
@@ -327,26 +374,47 @@ def _row_cumsum(values):
     -------
     cupy.ndarray of float64, shape (rows, cols + 1)
         The prefix sums.
+    cupy.ndarray of float64, shape (rows,)
+        Conservative error bounds, infinite on overflow.
     """
     global _ROW_CUMSUM
     if _ROW_CUMSUM is None:
         _ROW_CUMSUM = cp.RawKernel(r'''
-        extern "C" __global__ void row_cumsum(const double* x, double* out, long long rows, long long cols) {
+        extern "C" __global__ void row_cumsum(const double* x, double* out, double* error,
+                                             long long rows, long long cols, double inf) {
             long long r = (long long)blockDim.x * blockIdx.x + threadIdx.x;
             if (r >= rows) return;
-            double acc = 0.0;
+            double acc = 0.0, peak = 0.0, loss = 0.0;
             out[r * (cols + 1)] = 0.0;
             for (long long t = 0; t < cols; ++t) {
-                acc += x[r * cols + t];
+                double prev = acc, day = x[r * cols + t];
+                acc = prev + day;
+                double residual = fabs(prev) >= fabs(day) ? day - (acc - prev) : prev - (acc - day);
+                loss = isfinite(acc) ? fmax(loss, fabs(residual)) : inf;
+                peak = fmax(peak, fabs(acc));
                 out[r * (cols + 1) + t + 1] = acc;
             }
+            if (loss == 0.0) {
+                error[r] = 0.0;
+                return;
+            }
+            double radius = nextafter(cols * loss, inf);
+            double magnitude = nextafter(2.0 * peak + radius, inf);
+            if (!isfinite(magnitude)) {
+                error[r] = inf;
+                return;
+            }
+            double gap = nextafter(magnitude, inf) - magnitude;
+            error[r] = 2.0 * (radius + 2.0 * gap);
         }''', "row_cumsum", options=("--fmad=false",))
     values = cp.ascontiguousarray(values, dtype=cp.float64)
     rows, cols = values.shape
     out = cp.empty((rows, cols + 1), dtype=cp.float64)
+    error = cp.empty(rows, dtype=cp.float64)
     if rows:
-        _ROW_CUMSUM(((rows + 255) // 256,), (256,), (values, out, np.int64(rows), np.int64(cols)))
-    return out
+        args = (values, out, error, np.int64(rows), np.int64(cols), np.float64(np.inf))
+        _ROW_CUMSUM(((rows + 255) // 256,), (256,), args)
+    return out, error
 
 
 def _prefix(values, dtype):
@@ -355,17 +423,15 @@ def _prefix(values, dtype):
     Parameters
     ----------
     values : cupy.ndarray, shape (series, time)
-        The values to sum (bool, int or float).
+        Boolean or integer values to sum.
     dtype : numpy.dtype or type
-        The dtype of the sums; a float dtype uses `_row_cumsum` for time-ordered rounding.
+        The integer dtype of the sums.
 
     Returns
     -------
     cupy.ndarray of ``dtype``, shape (series, time + 1)
         The prefix sums.
     """
-    if np.dtype(dtype).kind == "f":
-        return _row_cumsum(values)
     out = cp.zeros((values.shape[0], values.shape[1] + 1), dtype=dtype)
     cp.cumsum(values, axis=1, dtype=dtype, out=out[:, 1:])
     return out
@@ -445,8 +511,12 @@ def _condition(plan_cond: P.CondPlan, tables: _Tables, job: _Block):
     a, b = windowed.span(job, plan_cond.first, plan_cond.last, plan_cond.since_start)
     ok, flags = _observe(tables, job, a, b)
     if plan_cond.kind == P.TOTAL:
+        if plan_cond.since_start and tables._error is not None:
+            b = cp.maximum(a, b)
         value = _gather(tables.px, job.series, b) - _gather(tables.px, job.series, a)
         amount = tables.amounts[plan_cond.cmp.key][job.series]
+        if tables._error is not None:
+            tables.correct_totals(value, amount, ok & job.valid, job.series, a, b)
         result = windowed.compare(plan_cond.cmp.op, value, amount)
     else:
         value = _gather(tables.pw, job.series, b) - _gather(tables.pw, job.series, a)

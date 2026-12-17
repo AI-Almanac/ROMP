@@ -54,6 +54,8 @@ Every key can stay unset. Order of use: the config value, then the region's defa
 | `percentage_threshold` | `0.5` | Share of ensemble members that must have an onset for the ensemble to have one. |
 | `explain_cells` | none | `[[lat, lon], ...]`. For each cell and year, writes an anatomy PNG and a `.txt` explain log of the observed onset to `output.figure_dir/explain/`. |
 
+Choose `rain_resolution: exact` to retain rainfall values finer than 0.1 mm. Each window total uses only the days in that window and rounds once to float64 before comparison. A total of 20 mm meets “at least 20 mm” and fails “more than 20 mm”. This can [change onset dates from older blends](migrating_from_onset_blending.md) at a threshold. Exact mode requires a first-passage rule and `forecast_history: none` for forecasts.
+
 Thresholds (for example the local mean 5-day total) are computed from the observations of `threshold_years` and cached (`runs/.cache`, or `<output.data_dir>/.onset_cache` with an explicit `data_dir`). Derived seasons (`dunning`) also compute a harmonic season analysis from those years.
 
 The old flat keys (`wet_init`, `wet_threshold`, `wet_spell`, `dry_threshold`, `dry_spell`, `dry_extent`, `thresh_file`, `thresh_var`, `earliest_onset_date`) are no longer read; a config that has one is an error that points to `hcwf-run convert` (see "Converting the old flat keys"). Put the change in a definition with `extends:`.

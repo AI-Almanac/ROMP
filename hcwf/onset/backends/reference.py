@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from hcwf.onset import plan as P
-from hcwf.onset.backends import windowed
+from hcwf.onset.backends import exact, windowed
 from hcwf.onset.model import Detection, Jobs, Status, StitchedJobs
 
 __all__ = ["Evaluation", "Tables", "detect", "evaluate"]
@@ -271,9 +271,8 @@ class _Block:
 class Tables:
     """Prefix tables over the series, built once per `detect` call.
 
-    Builds prefix sums of rain, missing days, wet days and dry days, and the per-veto spell tables. Rain is int64
-    tenths, or float64 mm (summed in time order from day 0) for exact resolution; ``per_mm`` is the number of rain
-    units in a mm (10, or 1 when exact).
+    Builds prefix sums of integer rain, missing days, wet days and dry days, and the per-veto spell tables.
+    Exact-mode totals sum the original float64 millimetres within each window.
 
     Parameters
     ----------
@@ -304,8 +303,10 @@ class Tables:
         Rain units per mm: 10 for tenths, 1 for exact mm.
     wet, dry : numpy.ndarray of bool, shape (series, time)
         Wet and dry days (never on a missing day).
-    px, pm, pw, pd : numpy.ndarray, shape (series, time + 1)
-        Prefix sums of rain, missing days, wet days and dry days; ``p[:, t]`` sums days ``[0, t)``.
+    px : numpy.ndarray, shape (series, time + 1), or None
+        Prefix sums of rain, omitted for exact first-passage rules.
+    pm, pw, pd : numpy.ndarray, shape (series, time + 1)
+        Prefix sums of missing days, wet days and dry days; ``p[:, t]`` sums days ``[0, t)``.
     veto_prefix : list of numpy.ndarray
         One int32 prefix table of spell start days per veto of the plan, shape ``(series, time + 2)``.
     next_wet : numpy.ndarray of int32, shape (series, time) or None
@@ -326,7 +327,7 @@ class Tables:
             self.dry = ~missing & ~self.wet
         else:
             self.dry = ~missing & windowed.compare(plan.dry.op, x, amounts[plan.dry.key][:, None])
-        self.px = _prefix(x, x.dtype)
+        self.px = _prefix(x, x.dtype) if self.per_mm == 10 or plan.family == P.CURVE else None
         self.pm = _prefix(missing, np.int32)
         self.pw = _prefix(self.wet, np.int32)
         self.pd = _prefix(self.dry, np.int32)
@@ -358,7 +359,10 @@ class Tables:
                 if veto.placement == P.BEGINS:
                     holds[:, 1:span] &= ~self.dry[:, :span - 1]
             else:
-                total = self.px[:, length:] - self.px[:, :span]
+                if self.px is None:
+                    total = exact.rolling_totals(self.x, length)
+                else:
+                    total = self.px[:, length:] - self.px[:, :span]
                 amount = self.amounts[veto.cmp.key][:, None]
                 complete = (self.pm[:, length:] - self.pm[:, :span]) == 0
                 holds[:, :span] = complete & windowed.compare(veto.cmp.op, total, amount)
@@ -493,7 +497,11 @@ def _condition(plan_cond: P.CondPlan, tables: Tables, job: _Block) -> CondFacts:
     a, b = windowed.span(job, plan_cond.first, plan_cond.last, plan_cond.since_start)
     ok, flags = _observe(tables, job, a, b)
     if plan_cond.kind == P.TOTAL:
-        value = _gather(tables.px, job.series, b) - _gather(tables.px, job.series, a)
+        if tables.px is None:
+            totals = exact.growing_totals if plan_cond.since_start else exact.window_totals
+            value = totals(tables.x, job.series, a, b)
+        else:
+            value = _gather(tables.px, job.series, b) - _gather(tables.px, job.series, a)
         amount = tables.amounts[plan_cond.cmp.key][job.series]
         result = windowed.compare(plan_cond.cmp.op, value, amount)
     else:
@@ -680,6 +688,8 @@ class Evaluation:
             limit = min(int(facts.last[job, cand]) if spell_plan.placement == P.INSIDE else end, end) - 1
             while last + 1 <= limit and tables.dry[series, last + 1]:
                 last += 1
+        if tables.px is None:
+            return first, last, float(exact.window_totals(tables.x, series, first, last + 1))
         return first, last, tables.px[series, last + 1] - tables.px[series, first]
 
 
