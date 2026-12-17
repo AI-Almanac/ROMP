@@ -53,6 +53,19 @@ def test_mean_total_during_season():
     assert compute_threshold(spec, rain, (2001, 2003))[0, 0] == pytest.approx(5.0)
 
 
+@pytest.mark.parametrize("days, expected", [
+    ([1.2, 16, 0, 1, 16, 3, np.nan, 100, 100], 20.0),
+    ([20, 2.0**-49, 2.0**-103], np.nextafter(20., np.inf)),
+])
+def test_exact_quantile_rounds_each_complete_window_once(days, expected):
+    """Exclude gaps and retain even a small contribution that breaks a rounding tie."""
+    dates = pd.date_range("2001-01-01", periods=len(days))
+    da = xr.DataArray(days, dims="time", coords={"time": dates})
+    rain = ingest(da, day_boundary=START, units="mm", rain_resolution="exact")
+    spec = ThresholdSpec("quantile_total", days=3, quantile=1.0)
+    assert compute_threshold(spec, rain, (2001, 2001), max_missing_fraction=0.2) == expected
+
+
 def test_quantile_total_hand_computed():
     """The quantile total threshold matches hand-computed window sums at the median and maximum."""
     rain = make_rain(lambda i, t, c: float(t.day) if t.month == 3 and t.day <= 10 else 0.0)

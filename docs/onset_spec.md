@@ -168,9 +168,8 @@ dataset and years, and the output records both (section 9).
 
 * **Amount:** `<comparator> <number> mm`, or `<comparator> <threshold name>`.
   Comparators: `at least` (>=), `more than` (>), `less than` (<), `at most`
-  (<=). The symbols `>=`, `>`, `<`, `<=` are also accepted. Fixed amounts use
-  whole tenths of a mm by default. Loading with `fine_amounts=True` permits
-  finer amounts for `rain_resolution: exact`.
+  (<=). The symbols `>=`, `>`, `<`, `<=` are also accepted. Fixed amounts must
+  be whole tenths of a mm.
 * **Count:** `<comparator> <integer>`.
 * **Duration:** `<integer> day` or `<integer> days`.
 * **Span:** `days A to B`, `day A`, `N days after onset` (days 2 to N+1),
@@ -184,15 +183,14 @@ with a message saying how to fix it:
 * a veto with neither `within` nor `starting within`;
 * `first wet day` reporting without a window;
 * a threshold name that isn't defined;
-* an amount finer than 0.1 mm unless fine amounts are enabled;
+* an amount finer than 0.1 mm;
 * a `dry run`/`dry window` whose length doesn't fit inside a `within` span.
 
 ## 4. Detection semantics
 
 Notation, for one series:
 
-* `x[t]` is rainfall in integer tenths of a mm or, for exact mode, float64
-  mm. The flag `v[t]` says day t has data,
+* `x[t]` is rainfall in tenths of a mm and `v[t]` says day t has data,
   for `t` in `[0, T)`.
 * `E <= T` is the job's data end.
 * Day `t` is wet when `v[t]` and `x[t]` passes the wet-day comparison. It
@@ -254,18 +252,11 @@ that is not F.
   * Otherwise the day is `m + 1` (`day after minimum`) or m
     (`day of minimum`), with status `ONSET`.
 
-**Exact rainfall.** With `rain_resolution: exact`, the daily inputs and
-thresholds are the stored binary64 millimetres. Sum only the days in the
-window, round that sum once to the nearest binary64 value (ties to even),
-then apply the specified comparison. This applies to trigger totals, dry
-windows, reported spell totals and the running totals used for a quantile.
-For example, 1, 16 and 3 mm always total 20 mm. They meet `at least 20 mm`
-and fail `more than 20 mm`, regardless of rainfall before the window.
-Even the next representable value above 20 passes the strict comparison.
-Exact mode preserves the input precision, so decimal-looking measurements
-can still have a different sum from their printed decimal values.
+With `rain_resolution: exact`, sum the stored float64 millimetres in each
+window and round once to float64. Compare directly with the threshold in
+mm. Earlier rain cannot change a tie, and strict comparisons stay strict.
 
-**Thresholds to integers.** In tenths mode, a per-cell threshold T in mm (float) is
+**Thresholds to integers (default resolution).** A per-cell threshold T in mm (float) is
 converted once, on the CPU, by comparator:
 
 * first `q = round(10 * T, 6)`;
@@ -294,8 +285,8 @@ same as comparing against T. Cells whose threshold is NaN get
   * `mm`, `mm/day`, `mm day-1`, `mm d-1`, `kg m-2`, `kg m-2 day-1` are taken as is.
   * `m`, `m/day` are multiplied by 1000.
   * Anything else is an error.
-* The default rounds values half-even to int32 tenths. Exact mode retains
-  float64 millimetres. NaN is missing (stored as 0 and flagged).
+* Values are rounded half-even to int32 tenths. NaN is missing (stored as 0
+  and flagged).
   * Values in `[-0.05, 0)` mm become 0.
   * Values below -0.05 mm become missing, with a warning giving the count.
 * The time axis must be daily and strictly increasing. Duplicates are an
@@ -362,7 +353,7 @@ init_dim=None, lead_dim=None, member_dim=None) -> ForecastRain`
 **Plan.** `plan.compile(definition) -> Plan` is a pure function of the
 definition. It turns spans into offsets and lists the prefix tables and
 per-cell amounts the rule needs. `plan.resolve_amounts(plan, thresholds,
-n_series=None, exact=False)` applies the policy in section 4 and returns `(amounts,
+n_series=None)` applies the rounding in section 4 and returns `(amounts,
 invalid)`. `invalid` flags series with a NaN threshold, which the engine marks
 `INSUFFICIENT_DATA` without searching. `n_series` is needed when the rule uses
 only fixed amounts.
@@ -370,8 +361,8 @@ only fixed amounts.
 **Backends.** All backends have one signature:
 
 ```python
-detect(plan, tenths: (S, T) int32 or float64, missing: (S, T) bool,
-       amounts: dict[str, (S,) int64 or float64], jobs: model.Jobs, *, trace=False,
+detect(plan, tenths: (S, T) int32, missing: (S, T) bool,
+       amounts: dict[str, (S,) int64], jobs: model.Jobs, *, trace=False,
        amount_windows=None)
     -> model.Detection
 ```
@@ -387,15 +378,8 @@ detect(plan, tenths: (S, T) int32 or float64, missing: (S, T) bool,
   * `numba`: parallel over jobs, with an early exit at the first candidate
     that is not F.
   * `gpu`: CuPy, full masks plus argmax. It is optional and needs `cupy`.
-* Counts use int32 prefixes. Integer rainfall uses int64 prefixes.
-  For exact rain the reference sums each interval directly. Numba and
-  CUDA track residuals of the prefix additions. They use a prefix
-  difference only when its error bound cannot change the comparison.
-  Ambiguous windows are summed again from their daily values. The GPU
-  groups these requests into batches for the host. The bound never
-  adjusts a threshold. Results must be bit-identical across backends.
-* Curve rules and searches that stitch observed history to the forecast
-  still require tenths mode.
+* Prefix sums are int64 (rain) and int32 (counts). Results must be
+  bit-identical across backends.
 
 **High level.**
 
@@ -539,7 +523,7 @@ hcwf/onset/
   sample_alignment.py  the fast alignment check on a sample of the evaluated data
   climatology.py  thresholds, harmonic seasons, cache, climatological onset
   plan.py         compile + resolve_amounts
-  backends/       reference.py, numba_cpu.py, gpu.py, exact.py (window sums), windowed.py (per-window amounts)
+  backends/       reference.py, numba_cpu.py, gpu.py, windowed.py (per-window amounts)
   engine.py       jobs from seasons and leads, detect_observed / detect_forecast, output, save
   calendar.py     date keys and season bounds
   detect.py       HCWF's adapter: runs one definition on the observations and each forecast for the metrics

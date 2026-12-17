@@ -77,7 +77,7 @@ Blending works in one fixed season of the onset definition: the only one, or the
 | `bins`, `probability_days`, `trim_after_true_onset`, `rain_transform` | The outcome bins (default week1..week4 and `later`), lead days summed into them (28), dropping issues after the observed onset, the rain feature transform. |
 | `outputs` | `intermediates` (`observations`, `features`: written as `observed_onsets.nc`, `weekly_features.nc`; any other name is refused when the file is read), `pickles`, `dir` (where `external_predictions` files are read from). |
 
-The `onset:` section sets the registry definition or inline `rule`, how rainfall and the search horizon are handled (`rain_resolution`, `missing`, `negatives`, `gaps`, `horizon`), and the source of thresholds (`threshold_years`, `thresholds`, `threshold_table`, `threshold_scale`). With `rain_resolution: exact`, the detector uses float64 millimetres and rounds each window total once. See [rainfall at a threshold](migrating_from_onset_blending.md) for how this affects blends trained by older versions.
+The onset itself comes from the `onset:` section: a registry definition or an inline `rule`, plus the options for reading rain and handling incomplete windows (`rain_resolution: exact`, `missing`, `negatives`, `gaps`, `horizon`), and thresholds from the observations, a table or a file (`threshold_years`, `thresholds`, `threshold_table`, `threshold_scale`).
 
 ## Where it runs: grid, polygons, political boundaries, any region
 

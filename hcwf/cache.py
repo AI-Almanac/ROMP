@@ -807,8 +807,7 @@ def store_kinds(root, kinds=None) -> list[Store]:
 
 _ONSET_ENGINE = ("hcwf.onset.engine", "hcwf.onset.plan", "hcwf.onset.calendar", "hcwf.onset.model", "hcwf.onset.units",
                  "hcwf.onset.tenths_kernel", "hcwf.onset.thresholds", "hcwf.onset.definition", "hcwf.onset.ingest",
-                 "hcwf.onset.backends", "hcwf.onset.backends.exact", "hcwf.onset.backends.numba_cpu",
-                 "hcwf.onset.backends.gpu",
+                 "hcwf.onset.backends", "hcwf.onset.backends.numba_cpu", "hcwf.onset.backends.gpu",
                  "hcwf.onset.backends.reference", "hcwf.onset.backends.windowed")
 """The modules that turn rain into onsets: the engine, its plan and backends, the definition and the ingest into tenths."""
 _READERS = ("hcwf.io.observations", "hcwf.io.reference", "hcwf.io.forecasts", "hcwf.io.stores", "hcwf.io.dims",

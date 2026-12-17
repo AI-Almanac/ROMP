@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from hcwf.onset import plan as P
-from hcwf.onset.backends import exact, windowed
+from hcwf.onset.backends import windowed
 from hcwf.onset.model import Detection, Jobs, Status, StitchedJobs
 
 __all__ = ["Evaluation", "Tables", "detect", "evaluate"]
@@ -360,7 +360,8 @@ class Tables:
                     holds[:, 1:span] &= ~self.dry[:, :span - 1]
             else:
                 if self.px is None:
-                    total = exact.rolling_totals(self.x, length)
+                    starts = np.arange(span)
+                    total = windowed.window_totals(self.x, np.arange(len(self.x))[:, None], starts, starts + length)
                 else:
                     total = self.px[:, length:] - self.px[:, :span]
                 amount = self.amounts[veto.cmp.key][:, None]
@@ -498,8 +499,7 @@ def _condition(plan_cond: P.CondPlan, tables: Tables, job: _Block) -> CondFacts:
     ok, flags = _observe(tables, job, a, b)
     if plan_cond.kind == P.TOTAL:
         if tables.px is None:
-            totals = exact.growing_totals if plan_cond.since_start else exact.window_totals
-            value = totals(tables.x, job.series, a, b)
+            value = windowed.window_totals(tables.x, job.series, a, b)
         else:
             value = _gather(tables.px, job.series, b) - _gather(tables.px, job.series, a)
         amount = tables.amounts[plan_cond.cmp.key][job.series]
@@ -689,7 +689,7 @@ class Evaluation:
             while last + 1 <= limit and tables.dry[series, last + 1]:
                 last += 1
         if tables.px is None:
-            return first, last, float(exact.window_totals(tables.x, series, first, last + 1))
+            return first, last, windowed.sum_mm(tables.x[series, first:last + 1])
         return first, last, tables.px[series, last + 1] - tables.px[series, first]
 
 
