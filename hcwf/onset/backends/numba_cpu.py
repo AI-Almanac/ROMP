@@ -376,7 +376,7 @@ if numba is not None:
                 ax += x
                 if bounds is not None:
                     largest = max(largest, abs(ax))
-                    residual = max(residual, abs(_residual(before, x, ax))) if np.isfinite(ax) else np.inf
+                    residual = max(residual, abs(_residual(before, x, ax)))
                 if miss:
                     am += 1
                 else:
@@ -390,7 +390,8 @@ if numba is not None:
                 if use_pd:
                     pd[s, t + 1] = ad
             if bounds is not None:
-                bounds[s] = _error_bound(n_time, largest, residual)
+                # A non-finite prefix stays non-finite through all subsequent additions.
+                bounds[s] = _error_bound(n_time, largest, residual) if np.isfinite(ax) else np.inf
 
     @njit(inline="always")
     def _dry_count(pm, pw, pd, use_pd, s, u, length):
