@@ -13,6 +13,8 @@ The module also holds the small helpers the other backends share (`compare`, `sp
 from __future__ import annotations
 
 import dataclasses
+import math
+from fractions import Fraction
 
 import numpy as np
 
@@ -141,6 +143,77 @@ def run(plan: P.Plan, amounts: dict[str, np.ndarray], starts: np.ndarray, jobs, 
         status[sel[got]] = out.status[got]
         pending[sel[got]] = False
     return Detection(day, status, None)
+
+
+def prefix_error(rain, prefixes):
+    """Bound rounding error in a difference of two prefixes of each series.
+
+    Parameters
+    ----------
+    rain : numpy.ndarray or cupy.ndarray
+        Daily millimetres with missing days zeroed.
+    prefixes : numpy.ndarray or cupy.ndarray
+        Cumulative rainfall with a leading zero.
+
+    Returns
+    -------
+    array_like
+        Absolute error bound in mm per series.
+    """
+    # Each addition loses at most eps * peak. Allow for subtraction and final rounding too.
+    peak = abs(prefixes).max(axis=1)
+    error = peak * (4 * (rain.shape[1] + 4) * np.finfo(float).eps)
+    # Integer prefixes below 2**53 are exact, even when a window equals the threshold.
+    error[(peak < 2**53) & (rain == rain.round()).all(axis=1)] = 0.0
+    return error
+
+
+def sum_mm(days):
+    """Round the sum of the original daily millimetres once.
+
+    Parameters
+    ----------
+    days : numpy.ndarray
+        One window of finite rainfall values.
+
+    Returns
+    -------
+    float
+        Rainfall in mm.
+    """
+    try:
+        return math.fsum(days)
+    except OverflowError:
+        # Even a finite total can overflow an intermediate addition.
+        total = sum(map(Fraction.from_float, days))
+        try:
+            return float(total)
+        except OverflowError:
+            return math.inf if total > 0 else -math.inf
+
+
+def window_totals(rain, series, first, last):
+    """Sum each interval of exact rain without carrying in earlier rounding errors.
+
+    Parameters
+    ----------
+    rain : numpy.ndarray
+        Millimetres by series and day, missing days zeroed.
+    series : array_like
+        Series indices.
+    first : array_like
+        Start days, inclusive.
+    last : array_like
+        End days, exclusive.
+
+    Returns
+    -------
+    numpy.ndarray
+        Totals in the broadcast shape of the indices.
+    """
+    rows, starts, ends = np.broadcast_arrays(series, np.maximum(first, 0), np.maximum(last, 0))
+    totals = (sum_mm(rain[s, a:b]) for s, a, b in zip(rows.flat, starts.flat, ends.flat))
+    return np.fromiter(totals, dtype=float, count=rows.size).reshape(rows.shape)
 
 
 def compare(op: int, value, amount):

@@ -13,8 +13,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from _oracle.onset_rule import find_onsets
-from test_onset_parity import BACKENDS, HEAD, assert_same, random_rain, rule
+from test_onset_parity import BACKENDS, HEAD, assert_same, find_onsets, random_rain, rule
 from hcwf.onset import definition as D
 from hcwf.onset import engine
 from hcwf.onset import plan as P

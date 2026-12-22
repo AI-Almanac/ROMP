@@ -252,7 +252,11 @@ that is not F.
   * Otherwise the day is `m + 1` (`day after minimum`) or m
     (`day of minimum`), with status `ONSET`.
 
-**Thresholds to integers.** A per-cell threshold T in mm (float) is
+With `rain_resolution: exact`, sum the stored float64 millimetres in each
+window and round once to float64. Compare directly with the threshold in
+mm. Earlier rain cannot change a tie, and strict comparisons stay strict.
+
+**Thresholds to integers (default resolution).** A per-cell threshold T in mm (float) is
 converted once, on the CPU, by comparator:
 
 * first `q = round(10 * T, 6)`;
